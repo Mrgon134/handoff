@@ -1,0 +1,76 @@
+namespace handoff
+
+pub struct SqlRows {
+    pub rows: Vec<Vec<str>>,
+    /// Byte length of every cell, parallel to rows (used for session sizes).
+    pub lens: Vec<Vec<u64>>,
+    pub error: str,
+}
+
+pub fn SqlRows.failed(e: str) -> SqlRows { SqlRows { rows: Vec.new(), lens: Vec.new(), error: e.clone() } }
+
+pub fn sql_cell(rows: bsqlite.RowSet, i: u64, c: u64) -> str {
+    if rows.cell(i, c) is .Some(v) {
+        match v {
+            .Text(b) => std.text.from_utf8_lossy(b.view_of()),
+            .Int(n) => "$n",
+            .Real(f) => "$f",
+            .Null => "",
+            .Blob(b) => std.text.from_utf8_lossy(b.view_of()),
+        }
+    } else { "" }
+}
+
+pub fn sql_cell_len(rows: bsqlite.RowSet, i: u64, c: u64) -> u64 {
+    if rows.cell(i, c) is .Some(v) {
+        match v {
+            .Text(b) => b.len(),
+            .Blob(b) => b.len(),
+            .Int(_) => 8,
+            .Real(_) => 8,
+            .Null => 0,
+        }
+    } else { 0 }
+}
+
+/// True when the file starts with the SQLite header magic.
+pub fn is_sqlite_file(path: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return false
+    let magic = "SQLite format 3"
+    if bytes.len() < 16 { return false }
+    for i in 0..magic.len() {
+        if bytes[i] != magic.byte(i) { return false }
+    }
+    bytes[15] == 0
+}
+
+/// Run one read-only query with text parameters bound to '?'. Errors come back as text.
+pub fn sql_query(path: str, sql: str, params: Vec<str>, cols: u64) -> SqlRows needs { std.sys.Fs } {
+    let opened = try { Option.Some(bsqlite.Database.open(path)?) } catch { e => { let _why = "$e"; Option.None<bsqlite.Database> } }
+    let db = opened ?? return SqlRows.failed("cannot open SQLite database $path (not a valid or readable SQLite file)")
+    let bound: Vec<bsqlite.OwnedVal> = Vec.new()
+    for p in params { bound.push(bsqlite.OwnedVal.text(p)) }
+    let result = try { Option.Some(db.query_params(sql, bound.view_of())?) } catch { e => { let _why = "$e"; Option.None<bsqlite.RowSet> } }
+    if result is .Some(rs) {
+        let out = SqlRows { rows: Vec.new(), lens: Vec.new(), error: "" }
+        for i in 0..rs.len() {
+            let row: Vec<str> = Vec.new()
+            let len: Vec<u64> = Vec.new()
+            for c in 0..cols {
+                row.push(sql_cell(rs, i, c))
+                len.push(sql_cell_len(rs, i, c))
+            }
+            out.rows.push(row)
+            out.lens.push(len)
+        }
+        bsqlite.Database.close(move db)
+        return out
+    }
+    bsqlite.Database.close(move db)
+    SqlRows.failed("query failed on $path: $sql")
+}
+
+pub fn sql_has_table(path: str, name: str) -> bool needs { std.sys.Fs } {
+    let r = sql_query(path, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name.clone()], 1)
+    r.error.is_empty() && r.rows.len() > 0
+}

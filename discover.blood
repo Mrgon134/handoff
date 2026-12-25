@@ -1,0 +1,268 @@
+namespace handoff
+
+pub struct Candidate {
+    pub agent: str,
+    pub path: str,
+    pub cwd: str,
+    pub bytes: u64,
+    pub mtime_ns: i64,
+    pub turns: u64,
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+pub fn claude_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(d) { if !d.is_empty() { return pjoin(d, "projects") } }
+    pjoin(home_dir(), ".claude/projects")
+}
+
+pub fn codex_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CODEX_HOME") is .Some(d) { if !d.is_empty() { return pjoin(d, "sessions") } }
+    pjoin(home_dir(), ".codex/sessions")
+}
+
+pub fn opencode_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) { if !d.is_empty() { return pjoin(d, "opencode") } }
+    pjoin(home_dir(), ".local/share/opencode")
+}
+
+/// Claude Code encodes the project path by replacing every non-alphanumeric byte with '-'.
+pub fn claude_encode(path: str) -> str {
+    let out = std.text.with_capacity(path.len())
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if ok { out.push(path[i..i + 1]) } else { out.push("-") }
+    }
+    out
+}
+
+pub fn norm_dir(p: str) -> str {
+    let s = p.trim().clone()
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+/// Same directory, or one inside the other (sessions started in a subfolder still belong to the repo).
+pub fn cwd_matches(session_cwd: str, repo: str) -> bool {
+    let a = norm_dir(session_cwd)
+    let b = norm_dir(repo)
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    if a.starts_with("$b/") { return true }
+    false
+}
+
+/// Git top-level of a directory, or "" when it is not inside a work tree.
+pub fn git_toplevel(repo: str) -> str needs { std.sys.Process } {
+    if git_run(repo, ["rev-parse", "--show-toplevel"]) is .Some(t) { return norm_dir(t.trim()) }
+    ""
+}
+
+/// Discovery scope: inside a git work tree, match against the repository top-level so running
+/// from a subdirectory still finds the repo's sessions, without pulling in sessions of nested repos
+/// when listing a plain parent directory.
+pub fn discovery_scope(repo: str) -> str needs { std.sys.Process } {
+    let top = git_toplevel(repo)
+    if top.is_empty() { repo.clone() } else { top }
+}
+
+pub fn walk_files(dir: str, suffix: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    for e in list_dir(dir) {
+        let p = pjoin(dir, e.name)
+        if is_dir(p) { walk_files(p, suffix, depth + 1, mut out) }
+        else if e.name.ends_with(suffix) { out.push(p) }
+    }
+}
+
+/// Read only the head of a transcript to find its recorded cwd cheaply.
+pub fn peek_cwd(path: str, agent: str) -> str needs { std.sys.Fs } {
+    let text = read_lossy(path)
+    let lines = text.lines()
+    let seen: u64 = 0
+    for line in lines {
+        if seen >= 40 { break }
+        seen = seen + 1
+        if parse_json(line) is .Some(v) {
+            if agent == "claude" {
+                let c = jstr(v, "cwd")
+                if !c.is_empty() { return c }
+            } else if agent == "codex" {
+                if v.get_view("payload") is .Some(p) {
+                    let c = jstr(p, "cwd")
+                    if !c.is_empty() { return c }
+                }
+            }
+        }
+    }
+    ""
+}
+
+pub fn candidate_from(agent: str, path: str, move cwd: str) -> Candidate needs { std.sys.Fs } {
+    Candidate { agent: agent.clone(), path: path.clone(), cwd, bytes: file_size(path), mtime_ns: file_mtime_ns(path), turns: 0 }
+}
+
+pub fn discover_claude(repo: str, allow_subdirs: bool, mut out: Vec<Candidate>) needs { std.sys.Fs, std.sys.Env } {
+    let root = claude_root()
+    if !is_dir(root) { return }
+    let encoded = claude_encode(norm_dir(repo))
+    for d in list_dir(root) {
+        let dir = pjoin(root, d.name)
+        if !is_dir(dir) { continue }
+        let name_match = d.name == encoded
+        for e in list_dir(dir) {
+            if !e.name.ends_with(".jsonl") { continue }
+            let p = pjoin(dir, e.name)
+            if !is_file(p) { continue }
+            let cwd = peek_cwd(p, "claude")
+            if name_match || norm_dir(cwd) == norm_dir(repo) || (allow_subdirs && cwd_matches(cwd, repo)) { out.push(candidate_from("claude", p, cwd)) }
+        }
+    }
+}
+
+pub fn discover_codex(repo: str, allow_subdirs: bool, mut out: Vec<Candidate>) needs { std.sys.Fs, std.sys.Env } {
+    let root = codex_root()
+    if !is_dir(root) { return }
+    let files: Vec<str> = Vec.new()
+    walk_files(root, ".jsonl", 0, mut files)
+    for p in files {
+        let cwd = peek_cwd(p, "codex")
+        if norm_dir(cwd) == norm_dir(repo) || (allow_subdirs && cwd_matches(cwd, repo)) { out.push(candidate_from("codex", p, cwd)) }
+    }
+}
+
+/// Legacy OpenCode file storage: storage/session/<projectID>/ses_*.json plus message/ and part/ trees.
+pub fn opencode_session_text(storage: str, session_file: str) -> str needs { std.sys.Fs } {
+    let session_json = read_lossy(session_file)
+    let info = parse_json(session_json) ?? return ""
+    let sid = jstr(info, "id")
+    if sid.is_empty() { return "" }
+    let msg_dir = pjoin(pjoin(storage, "message"), sid)
+    let msgs: Vec<std.json.Value> = Vec.new()
+    let ids: Vec<str> = Vec.new()
+    for e in list_dir(msg_dir) {
+        if e.name.ends_with(".json") { ids.push(pjoin(msg_dir, e.name)) }
+    }
+    // message ids are time-ordered (msg_...), so sort by file name
+    ids.sort()
+    let parts_root = pjoin(storage, "part")
+    let assembled = std.text.with_capacity(session_json.len() + 256)
+    assembled.push("{\"info\":")
+    assembled.push(session_json.trim())
+    assembled.push(",\"messages\":[")
+    let first = true
+    for mp in ids {
+        if parse_json(read_lossy(mp)) is .Some(m) {
+            let mid = jstr(m, "id")
+            if !first { assembled.push(",") }
+            first = false
+            assembled.push("{\"info\":")
+            assembled.push(std.json.Value.encode(m))
+            assembled.push(",\"parts\":[")
+            let pdir = pjoin(parts_root, mid)
+            let pfiles: Vec<str> = Vec.new()
+            for e in list_dir(pdir) {
+                if e.name.ends_with(".json") { pfiles.push(pjoin(pdir, e.name)) }
+            }
+            pfiles.sort()
+            let pfirst = true
+            for pp in pfiles {
+                let pt = read_lossy(pp)
+                if pt.trim().is_empty() { continue }
+                if !pfirst { assembled.push(",") }
+                pfirst = false
+                assembled.push(pt.trim())
+            }
+            assembled.push("]}")
+        }
+    }
+    assembled.push("]}")
+    let _ = msgs
+    assembled
+}
+
+pub fn discover_opencode(repo: str, allow_subdirs: bool, mut out: Vec<Candidate>) needs { std.sys.Fs, std.sys.Env } {
+    let storage = pjoin(opencode_root(), "storage")
+    let sroot = pjoin(storage, "session")
+    if !is_dir(sroot) { return }
+    for d in list_dir(sroot) {
+        let dir = pjoin(sroot, d.name)
+        if !is_dir(dir) { continue }
+        for e in list_dir(dir) {
+            if !e.name.ends_with(".json") { continue }
+            let p = pjoin(dir, e.name)
+            if parse_json(read_lossy(p)) is .Some(v) {
+                let cwd = jstr(v, "directory")
+                if norm_dir(cwd) == norm_dir(repo) || (allow_subdirs && cwd_matches(cwd, repo)) { out.push(candidate_from("opencode", p, cwd)) }
+            }
+        }
+    }
+}
+
+/// scope is the git top-level when inside a work tree, otherwise the directory itself.
+/// allow_subdirs is true only for a git top-level.
+pub fn discover_all(scope: str, allow_subdirs: bool, from: str) -> Vec<Candidate> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Candidate> = Vec.new()
+    if from == "auto" || from == "claude" { discover_claude(scope, allow_subdirs, mut out) }
+    if from == "auto" || from == "codex" { discover_codex(scope, allow_subdirs, mut out) }
+    if from == "auto" || from == "opencode" { discover_opencode(scope, allow_subdirs, mut out) }
+    if from == "auto" || from == "opencode" { discover_opencode_db(scope, allow_subdirs, mut out) }
+    out.sort_by { (a: Candidate, b: Candidate) -> std.Ordering =>
+        if a.mtime_ns > b.mtime_ns { .Less } else if a.mtime_ns < b.mtime_ns { .Greater } else { std.text.cmp(a.path, b.path) }
+    }
+    out
+}
+
+/// Load a candidate (assembling OpenCode storage sessions) and parse it.
+pub fn load_candidate(c: Candidate) -> Session needs { std.sys.Fs } {
+    let s = if c.agent == "opencode" && is_db_ref(c.path) {
+        load_db_session(c.path, "", false)
+    } else if c.agent == "opencode" && !c.path.ends_with(".jsonl") && is_opencode_storage_session(c.path) {
+        let storage = opencode_storage_of(c.path)
+        parse_transcript(c.path, opencode_session_text(storage, c.path), "opencode")
+    } else {
+        parse_transcript(c.path, read_lossy(c.path), c.agent)
+    }
+    if !(c.agent == "opencode" && is_db_ref(c.path)) { s.bytes = file_size(c.path) }
+    if c.agent == "opencode" && !is_db_ref(c.path) && is_opencode_storage_session(c.path) {
+        s.bytes = opencode_session_bytes(opencode_storage_of(c.path), c.path)
+    }
+    s.mtime_ns = c.mtime_ns
+    if s.cwd.is_empty() { s.cwd = c.cwd.clone() }
+    s
+}
+
+/// Total bytes of an OpenCode storage session: its session file plus message and part files.
+pub fn opencode_session_bytes(storage: str, session_file: str) -> u64 needs { std.sys.Fs } {
+    let total = file_size(session_file)
+    if parse_json(read_lossy(session_file)) is .Some(info) {
+        let sid = jstr(info, "id")
+        let msg_dir = pjoin(pjoin(storage, "message"), sid)
+        for e in list_dir(msg_dir) {
+            if !e.name.ends_with(".json") { continue }
+            total = total + file_size(pjoin(msg_dir, e.name))
+            let mid = e.name[0..e.name.len() - 5].clone()
+            let pdir = pjoin(pjoin(storage, "part"), mid)
+            for pe in list_dir(pdir) { total = total + file_size(pjoin(pdir, pe.name)) }
+        }
+    }
+    total
+}
+
+pub fn is_opencode_storage_session(path: str) -> bool needs { std.sys.Fs } {
+    if !path.ends_with(".json") { return false }
+    if parse_json(read_lossy(path)) is .Some(v) {
+        return v.get_view("messages") is .None && !jstr(v, "id").is_empty() && v.get_view("directory") is .Some(_)
+    }
+    false
+}
+
+/// .../storage/session/<project>/ses_x.json -> .../storage
+pub fn opencode_storage_of(path: str) -> str {
+    let marker = "/storage/session/"
+    let i = path.find(marker) ?? return ""
+    path[0..i + "/storage".len()].clone()
+}

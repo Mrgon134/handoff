@@ -1,0 +1,141 @@
+namespace handoff
+
+test "claude encode replaces non-alphanumerics" {
+    assert claude_encode("/tmp/hf-repo") == "-tmp-hf-repo"
+    assert claude_encode("/home/me/my.app") == "-home-me-my-app"
+}
+
+test "strip noise removes injected xml blocks but keeps prose" {
+    let t = strip_noise("Fix it.<system-reminder>ignore me</system-reminder> Now.")
+    assert t == "Fix it. Now."
+    assert strip_noise("use Vec<T> and a < b") == "use Vec<T> and a < b"
+    let c = strip_noise("<environment_context>\n  <cwd>/x</cwd>\n</environment_context>")
+    assert c == ""
+}
+
+test "verification detection respects word boundaries" {
+    assert is_verification("npm test")
+    assert is_verification("cd app && cargo test --all")
+    assert is_verification("bun test upload")
+    assert !is_verification("cat tsconfig.json")
+    assert !is_verification("ls")
+}
+
+test "constraint markers" {
+    assert has_constraint_marker("Don't change the schema")
+    assert has_constraint_marker("Never disable tests")
+    assert !has_constraint_marker("Add pagination")
+    assert strip_list_marker("2. keep it small") == "keep it small"
+}
+
+test "codex exit codes" {
+    assert output_failed("Exit code: 1\nOutput:\nboom")
+    assert !output_failed("Exit code: 0\nOutput:\nok")
+    assert output_failed("{\"output\":\"x\",\"metadata\":{\"exit_code\":2}}")
+    assert !output_failed("{\"output\":\"x\",\"metadata\":{\"exit_code\":0}}")
+}
+
+test "patch file extraction" {
+    let f = patch_files("*** Begin Patch\n*** Update File: src/a.ts\n*** Add File: src/b.ts\n*** End Patch")
+    assert f.len() == 2
+    assert f[0] == "src/a.ts"
+    assert f[1] == "src/b.ts"
+}
+
+test "claude transcript parsing" {
+    let text = "{\"type\":\"user\",\"cwd\":\"/work/api\",\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":\"Add limiter. Don't change the schema.\"}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"u1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/work/api/src/server.ts\"}}]}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u1\",\"content\":\"ok\"}]}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"u2\",\"name\":\"Bash\",\"input\":{\"command\":\"npm test\"}}]}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u2\",\"content\":\"FAIL\",\"is_error\":true}]}}\n{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"meta\"}}\nnot json\n"
+    assert detect_format(text) == "claude"
+    let s = parse_transcript("x.jsonl", text, "")
+    assert s.agent == "claude"
+    assert s.cwd == "/work/api"
+    assert s.prompts.len() == 1
+    assert s.calls.len() == 2
+    assert s.calls[1].command == "npm test"
+    assert s.calls[1].status == 2
+    assert s.calls[0].files[0] == "/work/api/src/server.ts"
+    assert s.bad_lines == 1
+}
+
+test "codex transcript parsing dedupes mirrored prompts" {
+    provide { std.sys.Host } {
+        let text = read_lossy("fixtures/codex-session.jsonl")
+        assert detect_format(text) == "codex"
+        let s = parse_transcript("fixtures/codex-session.jsonl", text, "auto")
+        assert s.agent == "codex"
+        assert s.cwd == "/work/api"
+        assert s.prompts.len() == 2
+        assert s.prompts[0].text == "Migrate the config loader from JSON to TOML without breaking existing JSON configs."
+        assert s.prompts[1].text == "Keep JSON support as a fallback and rerun the tests."
+        assert s.calls.len() == 3
+        assert s.calls[1].files.contains("src/config.ts")
+        assert s.calls[1].files.contains("src/toml.ts")
+        assert s.calls[2].command == "npm test"
+        assert s.calls[2].status == 2
+        assert s.assistant_msgs == 2
+    }
+}
+
+test "fixture files parse for claude and opencode" {
+    provide { std.sys.Host } {
+        let c = parse_transcript("fixtures/claude-session.jsonl", read_lossy("fixtures/claude-session.jsonl"), "")
+        assert c.agent == "claude"
+        assert c.prompts.len() == 2
+        assert c.prompts[1].text == "Fix the failing burst test. Never disable tests to make them pass."
+        let o = parse_transcript("fixtures/opencode-export.json", read_lossy("fixtures/opencode-export.json"), "")
+        assert o.agent == "opencode"
+        assert o.prompts.len() == 1
+        assert o.calls.len() == 2
+        assert o.calls[1].status == 2
+        let st = parse_transcript("ses", opencode_session_text("fixtures/opencode/storage", "fixtures/opencode/storage/session/proj1/ses_01.json"), "opencode")
+        assert st.prompts.len() == 2
+        assert st.cwd == "/work/api"
+    }
+}
+
+test "opencode export parsing" {
+    let text = "{\"info\":{\"id\":\"ses_02\",\"directory\":\"/work/api\"},\"messages\":[{\"info\":{\"role\":\"user\"},\"parts\":[{\"type\":\"text\",\"text\":\"Add pagination.\"}]},{\"info\":{\"role\":\"assistant\"},\"parts\":[{\"type\":\"text\",\"text\":\"Adding.\"},{\"type\":\"tool\",\"tool\":\"write\",\"callID\":\"c1\",\"state\":{\"status\":\"completed\",\"input\":{\"filePath\":\"src/users.ts\"}}},{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"c2\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"pytest -q\"},\"metadata\":{\"exit\":1}}}]}]}"
+    assert detect_format(text) == "opencode"
+    let s = parse_transcript("e.json", text, "")
+    assert s.agent == "opencode"
+    assert s.cwd == "/work/api"
+    assert s.prompts.len() == 1
+    assert s.assistant_msgs == 1
+    assert s.calls.len() == 2
+    assert s.calls[0].files[0] == "src/users.ts"
+    assert s.calls[1].status == 2
+}
+
+test "cli argument parsing" {
+    let o = match parse_args(["generate", "--from", "codex", "--to=json", "--max-chars", "1200"]) { .Ok(v) => v, .Err(_) => Options.default() }
+    assert o.from == "codex"
+    assert o.to == "json"
+    assert o.max_chars == 1200
+    assert parse_args(["--bogus"]) is .Err(_)
+    assert parse_args(["--from", "vim"]) is .Err(_)
+    assert parse_args(["--to", "vim"]) is .Err(_)
+    let l = match parse_args(["list"]) { .Ok(v) => v, .Err(_) => Options.default() }
+    assert l.command == "list"
+}
+
+test "max-chars budget is respected" {
+    let s = Session.new("claude", "s.jsonl")
+    s.add_prompt("Do the thing. Don't break it.", "")
+    let g = GitState { is_repo: false, root: "", branch: "", head: "", subject: "", files: Vec.new(), staged: 0, unstaged: 0, untracked: 0, diff_stat: "", note: "not a git repository" }
+    let b = extract_brief(s, g, "/repo")
+    let full = fit_markdown(s, g, b, "/repo", "markdown", 0)
+    assert full.contains("## Goal")
+    let small = fit_markdown(s, g, b, "/repo", "markdown", 200)
+    assert small.len() <= 200
+}
+
+test "database session references split on the last hash" {
+    let a = split_db_ref("/data/opencode.db#ses_v2_main")
+    assert a.0 == "/data/opencode.db"
+    assert a.1 == "ses_v2_main"
+    let b = split_db_ref("/data/opencode.db")
+    assert b.0 == "/data/opencode.db"
+    assert b.1 == ""
+    let c = split_db_ref("notes#1.jsonl")
+    assert c.0 == "notes#1.jsonl"
+    assert c.1 == ""
+}

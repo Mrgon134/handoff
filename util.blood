@@ -1,0 +1,152 @@
+namespace handoff
+
+/// Join a directory and a child with one '/'.
+pub fn pjoin(base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    if child.starts_with("/") { return child.clone() }
+    let b = base.clone()
+    while b.len() > 1 && b.ends_with("/") { b = b[0..b.len() - 1].clone() }
+    if b == "/" { return "/$child" }
+    "$b/$child"
+}
+
+pub fn basename(p: str) -> str {
+    let s = p.clone()
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    let i = s.rfind("/") ?? return s.clone()
+    if i + 1 < s.len() { s[i + 1..s.len()].clone() } else { s.clone() }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return false
+    st.kind is .Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return false
+    st.kind is .File
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// File contents as text; invalid UTF-8 is replaced, unreadable files give "".
+pub fn read_lossy(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return 0
+    st.len
+}
+
+pub fn file_mtime_ns(path: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return 0
+    st.modified.ns
+}
+
+pub fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => Vec.new() }
+}
+
+/// Collapse whitespace runs into single spaces and trim.
+pub fn one_line(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let pending_space = false
+    let started = false
+    let i = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let j = next_char(s, i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            if started { pending_space = true }
+        } else {
+            if pending_space { out.push(" ") }
+            pending_space = false
+            started = true
+            out.push(s[i..j])
+        }
+        i = j
+    }
+    out
+}
+
+/// Byte index just past the UTF-8 character starting at i.
+pub fn next_char(s: str, i: u64) -> u64 {
+    let j = i + 1
+    while j < s.len() && !s.is_char_boundary(j) { j = j + 1 }
+    j
+}
+
+/// Shorten to at most n bytes on a char boundary, adding "..." when cut.
+pub fn clip(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    if n <= 3 { return s[0..s.floor_char_boundary(n)].clone() }
+    let cut = s.floor_char_boundary(n - 3)
+    let head = s[0..cut].clone()
+    "$head..."
+}
+
+pub fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+pub fn push_unique(mut v: Vec<str>, item: str) {
+    let t = item.trim()
+    if t.is_empty() { return }
+    if !v.contains(t) { v.push(t.clone()) }
+}
+
+pub fn fmt_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1024 * 1024 {
+        let whole = bytes / 1024
+        let tenth = (bytes % 1024) * 10 / 1024
+        return "$whole.$tenth KB"
+    }
+    let whole = bytes / (1024 * 1024)
+    let tenth = (bytes % (1024 * 1024)) * 10 / (1024 * 1024)
+    "$whole.$tenth MB"
+}
+
+pub fn fmt_int(n: u64) -> str {
+    let raw = "$n"
+    let out = std.text.with_capacity(raw.len() + 4)
+    let len = raw.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(raw[i..i + 1])
+    }
+    out
+}
+
+pub fn fmt_time(ns: i64) -> str {
+    if ns <= 0 { return "-" }
+    let s = std.time.format_rfc3339(std.time.Timestamp { ns })
+    if s.len() >= 16 {
+        let d = s[0..10].clone()
+        let hm = s[11..16].clone()
+        "$d $hm UTC"
+    } else { s }
+}
+
+pub fn parse_u64_or(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let n = std.num.parse_u64(s) ?? return .None
+    .Some(n)
+}
+
+/// JSON string literal (with quotes).
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.to_str() ?? "\"\""
+}
+
+pub fn plural(n: u64, word: str) -> str {
+    if n == 1 { "$n $word" } else { "$n ${word}s" }
+}

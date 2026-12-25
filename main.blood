@@ -1,0 +1,243 @@
+namespace handoff
+
+pub struct Options {
+    pub command: str,
+    pub from: str,
+    pub to: str,
+    pub session: str,
+    pub repo: str,
+    pub out: str,
+    pub max_chars: u64,
+    pub help: bool,
+    pub version: bool,
+}
+
+pub fn Options.default() -> Options {
+    Options { command: "generate", from: "auto", to: "markdown", session: "", repo: "", out: "", max_chars: 6000, help: false, version: false }
+}
+
+pub struct CliError {
+    pub message: str,
+}
+
+pub fn usage() -> str {
+    "handoff — cross-agent session handoff briefs for Claude Code, Codex CLI, and OpenCode
+
+USAGE
+  handoff [generate] [flags]    Brief for the newest session of this repo (default)
+  handoff list [flags]         List local sessions for this repo across agents
+
+FLAGS
+  --from auto|claude|codex|opencode          Which agent's sessions to consider (default: auto)
+  --to markdown|claude|codex|opencode|cursor|json
+                                             Tailor the brief for the target agent (default: markdown)
+  --session <path>                           Parse this transcript (.jsonl/.json), OpenCode session file,
+                                             or OpenCode database (opencode.db or opencode.db#<session_id>)
+  --repo <dir>                               Repository to inspect (default: current directory)
+  --out <file>                               Write the brief to a file instead of stdout
+  --max-chars <n>                            Maximum size of the brief in bytes (default: 6000, 0 = unlimited)
+  -h, --help                                 Show this help
+  -V, --version                              Show version
+
+ENVIRONMENT
+  HOME, CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_DATA_HOME locate the agents' session stores.
+
+Everything runs locally. No network access and no LLM calls.
+"
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Options, CliError> {
+    let o = Options.default()
+    let i = 0
+    let positional_seen = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" { o.help = true }
+        else if a == "-V" || a == "--version" { o.version = true }
+        else if a == "--from" || a == "--to" || a == "--session" || a == "--repo" || a == "--out" || a == "--max-chars" {
+            if i + 1 >= args.len() { return .Err(CliError { message: "$a needs a value" }) }
+            let v = args[i + 1].clone()
+            i = i + 1
+            if a == "--from" { o.from = v }
+            else if a == "--to" { o.to = v }
+            else if a == "--session" { o.session = v }
+            else if a == "--repo" { o.repo = v }
+            else if a == "--out" { o.out = v }
+            else {
+                if parse_u64_or(v) is .Some(n) { o.max_chars = n }
+                else { return .Err(CliError { message: "--max-chars expects a non-negative integer, got '$v'" }) }
+            }
+        } else if a.starts_with("--from=") { o.from = a["--from=".len()..a.len()].clone() }
+        else if a.starts_with("--to=") { o.to = a["--to=".len()..a.len()].clone() }
+        else if a.starts_with("--session=") { o.session = a["--session=".len()..a.len()].clone() }
+        else if a.starts_with("--repo=") { o.repo = a["--repo=".len()..a.len()].clone() }
+        else if a.starts_with("--out=") { o.out = a["--out=".len()..a.len()].clone() }
+        else if a.starts_with("--max-chars=") {
+            let v = a["--max-chars=".len()..a.len()].clone()
+            if parse_u64_or(v) is .Some(n) { o.max_chars = n }
+            else { return .Err(CliError { message: "--max-chars expects a non-negative integer, got '$v'" }) }
+        } else if a.starts_with("-") {
+            return .Err(CliError { message: "unknown flag '$a'" })
+        } else if !positional_seen && (a == "generate" || a == "list") {
+            o.command = a
+            positional_seen = true
+        } else {
+            return .Err(CliError { message: "unexpected argument '$a'" })
+        }
+        i = i + 1
+    }
+    if !(o.from == "auto" || o.from == "claude" || o.from == "codex" || o.from == "opencode") {
+        return .Err(CliError { message: "--from must be auto, claude, codex, or opencode (got '${o.from}')" })
+    }
+    if !(o.to == "markdown" || o.to == "claude" || o.to == "codex" || o.to == "opencode" || o.to == "cursor" || o.to == "json") {
+        return .Err(CliError { message: "--to must be markdown, claude, codex, opencode, cursor, or json (got '${o.to}')" })
+    }
+    .Ok(o)
+}
+
+pub fn resolve_repo(repo: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = if repo.is_empty() { std.sys.Env.var("PWD") ?? "." } else { repo.clone() }
+    std.sys.Fs.resolve(base) ?? base
+}
+
+pub fn emit(text: str, out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if out.is_empty() {
+        std.sys.Stdio.write_out(text)?
+        return 0
+    }
+    let wrote = try { std.sys.write_text(out, text)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        std.sys.Stdio.eprintln("handoff: cannot write $out")
+        return 1
+    }
+    std.sys.Stdio.eprintln("handoff: wrote $out")
+    0
+}
+
+pub fn pad(s: str, width: u64) -> str {
+    let o = s.clone()
+    while o.len() < width { o.push(" ") }
+    o
+}
+
+pub fn render_list(repo: str, cands: Vec<Candidate>) -> str needs { std.sys.Fs } {
+    let o = std.text.with_capacity(512)
+    o.push("Sessions for $repo\n")
+    if cands.len() == 0 {
+        o.push("No local Claude Code, Codex CLI, or OpenCode sessions found for this repo.\n")
+        return o
+    }
+    o.push("${pad("AGENT", 10)} ${pad("SIZE", 10)} ${pad("TURNS", 6)} ${pad("MODIFIED", 21)} PATH\n")
+    for c in cands {
+        let s = load_candidate(c)
+        let turns = s.turns()
+        o.push("${pad(c.agent, 10)} ${pad(fmt_size(s.bytes), 10)} ${pad("$turns", 6)} ${pad(fmt_time(c.mtime_ns), 21)} ${c.path}\n")
+    }
+    o.push("${plural(cands.len(), "session")}, newest first.\n")
+    o
+}
+
+pub fn run(o: Options) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if o.help {
+        let _ = std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if o.version {
+        let _ = std.sys.Stdio.write_out("handoff 0.1.0\n")?
+        return 0
+    }
+    let repo = resolve_repo(o.repo)
+    if !is_dir(repo) {
+        std.sys.Stdio.eprintln("handoff: repo directory not found: $repo")
+        return 1
+    }
+    if o.command == "list" {
+        let cands = discover_all(discovery_scope(repo), !git_toplevel(repo).is_empty(), o.from)
+        return emit(render_list(discovery_scope(repo), cands), o.out)?
+    }
+    let session = if !o.session.is_empty() {
+        if is_dir(o.session) {
+            std.sys.Stdio.eprintln("handoff: --session expects a transcript file, but ${o.session} is a directory")
+            return 1
+        }
+        let db_named = o.session.ends_with(".db") || split_db_ref(o.session).0.ends_with(".db")
+        if db_named && exists(split_db_ref(o.session).0) && is_file(split_db_ref(o.session).0) && !is_sqlite_file(split_db_ref(o.session).0) {
+            std.sys.Stdio.eprintln("handoff: ${split_db_ref(o.session).0} is not a SQLite database")
+            return 1
+        }
+        if is_db_ref(o.session) || (exists(o.session) && is_file(o.session) && is_sqlite_file(o.session)) {
+            let parts = split_db_ref(o.session)
+            let problem = db_error(parts.0)
+            if !problem.is_empty() {
+                std.sys.Stdio.eprintln("handoff: $problem")
+                return 1
+            }
+            if o.from != "auto" && o.from != "opencode" {
+                std.sys.Stdio.eprintln("handoff: ${o.session} is an OpenCode database, not ${agent_label(o.from)} (drop --from or use --from opencode)")
+                return 1
+            }
+            if !db_has_session(o.session) {
+                if parts.1.is_empty() {
+                    std.sys.Stdio.eprintln("handoff: no sessions in ${parts.0}")
+                } else {
+                    std.sys.Stdio.eprintln("handoff: session ${parts.1} not found in ${parts.0}")
+                }
+                return 1
+            }
+            load_db_session(o.session, discovery_scope(repo), !git_toplevel(repo).is_empty())
+        } else {
+        if !exists(o.session) {
+            std.sys.Stdio.eprintln("handoff: session file not found: ${o.session}")
+            return 1
+        }
+        let s = if is_opencode_storage_session(o.session) {
+            let st = opencode_storage_of(o.session)
+            let assembled = parse_transcript(o.session, opencode_session_text(st, o.session), "opencode")
+            assembled.bytes = opencode_session_bytes(st, o.session)
+            assembled.mtime_ns = file_mtime_ns(o.session)
+            assembled
+        } else {
+            let text = read_lossy(o.session)
+            let detected = detect_format(text)
+            if o.from != "auto" && !detected.is_empty() && detected != o.from {
+                std.sys.Stdio.eprintln("handoff: ${o.session} looks like a ${agent_label(detected)} transcript, not ${agent_label(o.from)} (drop --from or use --from $detected)")
+                return 1
+            }
+            let fmt = if o.from == "auto" { detected.clone() } else { o.from.clone() }
+            let parsed = parse_transcript(o.session, text, fmt)
+            parsed.bytes = file_size(o.session)
+            parsed.mtime_ns = file_mtime_ns(o.session)
+            parsed
+        }
+        if s.agent.is_empty() {
+            std.sys.Stdio.eprintln("handoff: could not detect the transcript format of ${o.session} (expected Claude Code, Codex CLI, or OpenCode)")
+            return 1
+        }
+        s
+        }
+    } else {
+        let cands = discover_all(discovery_scope(repo), !git_toplevel(repo).is_empty(), o.from)
+        if cands.len() == 0 {
+            let who = if o.from == "auto" { "Claude Code, Codex CLI, or OpenCode" } else { agent_label(o.from) }
+            std.sys.Stdio.eprintln("handoff: no $who sessions found for $repo (use --session <path> to point at a transcript)")
+            return 1
+        }
+        load_candidate(cands[0])
+    }
+    let g = GitState.snapshot(repo)
+    let b = extract_brief(session, g, repo)
+    let text = if o.to == "json" { render_json(session, g, b, repo, o.max_chars) } else { fit_markdown(session, g, b, repo, o.to, o.max_chars) }
+    emit(text, o.out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let args = std.os.args()
+    match parse_args(args) {
+        .Ok(o) => run(o)?,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("handoff: ${e.message}")
+            std.sys.Stdio.eprintln("Try 'handoff --help'.")
+            2
+        },
+    }
+}

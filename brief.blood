@@ -1,0 +1,122 @@
+namespace handoff
+
+pub struct Check {
+    pub command: str,
+    /// "ok", "error", or "unknown"
+    pub status: str,
+    pub detail: str,
+}
+
+pub struct Brief {
+    pub goal: str,
+    pub latest: str,
+    pub constraints: Vec<str>,
+    pub files: Vec<str>,
+    pub checks: Vec<Check>,
+    pub failed_calls: u64,
+    pub est_tokens: u64,
+    pub turns: u64,
+    pub warnings: Vec<str>,
+}
+
+pub fn is_verification(command: str) -> bool {
+    let c = lower(command)
+    let needles = [
+        "npm test", "npm run test", "npm run lint", "npm run build", "npm run check", "npm run typecheck",
+        "pnpm test", "pnpm run test", "pnpm lint", "pnpm build", "pnpm typecheck",
+        "yarn test", "yarn lint", "yarn build", "bun test", "bun run test",
+        "cargo test", "cargo check", "cargo clippy", "cargo build", "cargo nextest",
+        "pytest", "python -m pytest", "unittest", "go test", "go vet", "go build",
+        "blood test", "blood check", "blood build", "blood lint",
+        "tsc", "eslint", "vitest", "jest", "ruff", "mypy", "make test", "make check", "gradle test", "mvn test", "dotnet test", "swift test",
+    ]
+    for n in needles {
+        if contains_word(c, n) { return true }
+    }
+    false
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+/// Substring match that requires word boundaries, so "tsc" does not match "tsconfig".
+pub fn contains_word(hay: str, needle: str) -> bool {
+    let n = needle.len()
+    if n == 0 || hay.len() < n { return false }
+    for i in 0..(hay.len() - n + 1) {
+        if hay[i..i + n] == needle {
+            let left_ok = i == 0 || !is_word_byte(hay.byte(i - 1))
+            let right_ok = i + n == hay.len() || !is_word_byte(hay.byte(i + n))
+            if left_ok && right_ok { return true }
+        }
+    }
+    false
+}
+
+pub fn has_constraint_marker(line: str) -> bool {
+    let l = lower(line)
+    let padded = " $l "
+    let markers = ["don't", "don’t", "do not", "never", "must", "avoid", "without", "keep ", "no need to", "shouldn't", "should not", "only "]
+    for m in markers {
+        if padded.contains(m) { return true }
+    }
+    false
+}
+
+pub fn strip_list_marker(line: str) -> str {
+    let s = line.trim().clone()
+    for p in ["- ", "* ", "• "] {
+        if s.starts_with(p) { return s[p.len()..s.len()].trim().clone() }
+    }
+    // "1. " / "2) "
+    let i = loop (k: u64 = 0) {
+        if k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' { continue(k + 1) }
+        break k
+    }
+    if i > 0 && i + 1 < s.len() && (s.byte(i) == '.' || s.byte(i) == ')') && s.byte(i + 1) == ' ' {
+        return s[i + 2..s.len()].trim().clone()
+    }
+    s
+}
+
+/// Make a path repo-relative when it sits inside the repo.
+pub fn relativize(path: str, repo: str) -> str {
+    let r = norm_dir(repo)
+    if !r.is_empty() && path.starts_with("$r/") { return path[r.len() + 1..path.len()].clone() }
+    path.clone()
+}
+
+pub fn extract_brief(s: Session, g: GitState, repo: str) -> Brief {
+    let b = Brief { goal: "", latest: "", constraints: Vec.new(), files: Vec.new(), checks: Vec.new(), failed_calls: 0, est_tokens: (s.bytes + 3) / 4, turns: s.turns(), warnings: Vec.new() }
+    if s.prompts.len() > 0 {
+        b.goal = s.prompts[0].text.clone()
+        b.latest = s.prompts[s.prompts.len() - 1].text.clone()
+    }
+    for p in s.prompts {
+        for line in p.text.lines() {
+            let l = strip_list_marker(line)
+            if l.len() < 4 || l.len() > 400 { continue }
+            if has_constraint_marker(l) { push_unique(mut b.constraints, one_line(l)) }
+        }
+    }
+    for c in s.calls {
+        for f in c.files { push_unique(mut b.files, relativize(relativize(f, repo), s.cwd)) }
+        if c.status == 2 { b.failed_calls = b.failed_calls + 1 }
+        if !c.command.is_empty() && is_verification(c.command) {
+            let status = if c.status == 1 { "ok" } else if c.status == 2 { "error" } else { "unknown" }
+            b.checks.push(Check { command: clip(one_line(c.command), 160), status, detail: if c.status == 2 { c.detail.clone() } else { "" } })
+        }
+    }
+    for f in g.files { push_unique(mut b.files, f.path) }
+    if b.est_tokens > 100000 {
+        b.warnings.push("Large transcript (~${fmt_int(b.est_tokens)} estimated tokens). Resuming it re-sends this history; starting a fresh session from this brief is usually cheaper.")
+    }
+    if b.turns > 50 {
+        b.warnings.push("Long session (${b.turns} turns). Older turns are likely stale or already compacted; treat this brief as the source of truth.")
+    }
+    if s.bad_lines > 0 {
+        b.warnings.push("${s.bad_lines} transcript line(s) could not be parsed as JSON and were skipped.")
+    }
+    b
+}

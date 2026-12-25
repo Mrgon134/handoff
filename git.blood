@@ -1,0 +1,87 @@
+namespace handoff
+
+pub struct GitFile {
+    pub code: str,
+    pub path: str,
+}
+
+pub struct GitState {
+    pub is_repo: bool,
+    pub root: str,
+    pub branch: str,
+    pub head: str,
+    pub subject: str,
+    pub files: Vec<GitFile>,
+    pub staged: u64,
+    pub unstaged: u64,
+    pub untracked: u64,
+    pub diff_stat: str,
+    pub note: str,
+}
+
+pub fn git_run(repo: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotepath=false")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 15000000000)
+    let out = std.sys.Process.run_status(cmd) ?? return .None
+    if out.status is .Code { code: 0 } { return .Some(out.stdout) }
+    .None
+}
+
+pub fn GitState.snapshot(repo: str) -> GitState needs { std.sys.Process } {
+    let g = GitState { is_repo: false, root: "", branch: "", head: "", subject: "", files: Vec.new(), staged: 0, unstaged: 0, untracked: 0, diff_stat: "", note: "" }
+    let top = git_run(repo, ["rev-parse", "--show-toplevel"]) ?? {
+        g.note = "not a git repository (or git is unavailable)"
+        return g
+    }
+    g.is_repo = true
+    g.root = top.trim()
+    if git_run(repo, ["rev-parse", "--abbrev-ref", "HEAD"]) is .Some(b) {
+        g.branch = b.trim()
+    }
+    if git_run(repo, ["rev-parse", "--short", "HEAD"]) is .Some(h) {
+        g.head = h.trim()
+        if git_run(repo, ["log", "-1", "--pretty=%s"]) is .Some(sj) { g.subject = sj.trim() }
+    } else {
+        g.head = "(no commits yet)"
+        if git_run(repo, ["symbolic-ref", "--short", "HEAD"]) is .Some(b) { g.branch = b.trim() }
+    }
+    if g.branch == "HEAD" { g.branch = "HEAD (detached)" }
+    if git_run(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) is .Some(st) {
+        for line in st.lines() {
+            if line.len() < 4 { continue }
+            let code = line[0..2].clone()
+            let path = line[3..line.len()].trim().clone()
+            if code == "??" { g.untracked = g.untracked + 1 }
+            else {
+                if code.byte(0) != ' ' { g.staged = g.staged + 1 }
+                if code.byte(1) != ' ' { g.unstaged = g.unstaged + 1 }
+            }
+            g.files.push(GitFile { code, path })
+        }
+    }
+    let stat = std.text.with_capacity(256)
+    if git_run(repo, ["diff", "--stat"]) is .Some(d) {
+        if !d.trim().is_empty() {
+            stat.push("# unstaged\n")
+            stat.push(d.trim_end())
+            stat.push("\n")
+        }
+    }
+    if git_run(repo, ["diff", "--cached", "--stat"]) is .Some(d) {
+        if !d.trim().is_empty() {
+            stat.push("# staged\n")
+            stat.push(d.trim_end())
+            stat.push("\n")
+        }
+    }
+    g.diff_stat = stat.trim_end()
+    g
+}
+
+pub fn GitState.dirty(g: GitState) -> bool { g.files.len() > 0 }

@@ -1,0 +1,264 @@
+namespace handoff
+
+pub fn target_header(to: str) -> str {
+    if to == "claude" { return "You are continuing work started in another coding-agent session. Read this handoff brief, inspect the listed files and `git status`, then continue from \"Latest request\". Do not redo finished work." }
+    if to == "codex" { return "Continue the task described in this handoff brief from a previous coding-agent session. Verify the current workspace state before editing, respect the constraints, and finish the latest request." }
+    if to == "opencode" { return "This is a handoff brief from a previous coding-agent session. Use it as context: check the git state and files touched, follow the constraints, and continue with the latest request." }
+    if to == "cursor" { return "Context handoff from a previous coding-agent session. Review the goal, constraints, files touched, and verification results below before making changes, then continue with the latest request." }
+    "Handoff brief from a previous coding-agent session."
+}
+
+pub fn agent_label(agent: str) -> str {
+    if agent == "claude" { return "Claude Code" }
+    if agent == "codex" { return "Codex CLI" }
+    if agent == "opencode" { return "OpenCode" }
+    if agent.is_empty() { return "unknown" }
+    agent.clone()
+}
+
+pub fn quote_block(text: str, max: u64) -> str {
+    let t = clip(text.trim(), max)
+    let out = std.text.with_capacity(t.len() + 16)
+    for line in t.lines() {
+        out.push("> ")
+        out.push(line)
+        out.push("\n")
+    }
+    if out.is_empty() { out.push("> (none)\n") }
+    out
+}
+
+pub fn render_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, limits: Limits) -> str {
+    let o = std.text.with_capacity(4096)
+    o.push("# Handoff: ${agent_label(s.agent)} session\n\n")
+    o.push(target_header(to))
+    o.push("\n\n## Source\n\n")
+    o.push("- Agent: ${agent_label(s.agent)}\n")
+    o.push("- Session: `${s.path}`\n")
+    if !s.cwd.is_empty() { o.push("- Session cwd: `${s.cwd}`\n") }
+    o.push("- Repo: `$repo`\n")
+    if !s.ended.is_empty() { o.push("- Last record: ${s.ended}\n") }
+    o.push("- File modified: ${fmt_time(s.mtime_ns)}\n")
+
+    o.push("\n## Goal\n\n")
+    o.push(quote_block(b.goal, limits.goal))
+    o.push("\n## Latest request\n\n")
+    if s.prompts.len() <= 1 && !b.goal.is_empty() {
+        o.push("Same as the goal (only one user prompt in this session).\n")
+    } else {
+        o.push(quote_block(b.latest, limits.latest))
+    }
+
+    o.push("\n## Constraints\n\n")
+    if b.constraints.len() == 0 { o.push("- None stated explicitly by the user.\n") }
+    let shown = 0
+    for c in b.constraints {
+        if shown >= limits.constraints { break }
+        o.push("- ${one_line(c)}\n")
+        shown = shown + 1
+    }
+    if b.constraints.len() > limits.constraints {
+        let more = b.constraints.len() - limits.constraints
+        o.push("- ... $more more\n")
+    }
+
+    o.push("\n## Files touched\n\n")
+    if b.files.len() == 0 { o.push("- No edited files detected in the session or git status.\n") }
+    let fshown = 0
+    for f in b.files {
+        if fshown >= limits.files { break }
+        let tag = git_tag(g, f)
+        o.push("- `$f`$tag\n")
+        fshown = fshown + 1
+    }
+    if b.files.len() > limits.files {
+        let more = b.files.len() - limits.files
+        o.push("- ... $more more\n")
+    }
+
+    o.push("\n## Verification\n\n")
+    if b.checks.len() == 0 { o.push("- No test, build, or lint commands detected in this session.\n") }
+    let start = if b.checks.len() > limits.checks { b.checks.len() - limits.checks } else { 0 }
+    if start > 0 { o.push("- ... $start earlier check(s) omitted\n") }
+    for i in start..b.checks.len() {
+        let c = b.checks[i]
+        let mark = if c.status == "ok" { "passed" } else if c.status == "error" { "FAILED" } else { "result unknown" }
+        o.push("- `${c.command}` — $mark\n")
+        if !c.detail.is_empty() { o.push("  - ${clip(c.detail, 160)}\n") }
+    }
+    if b.failed_calls > 0 { o.push("- Tool calls that returned errors: ${b.failed_calls}\n") }
+
+    o.push("\n## Git state\n\n")
+    if !g.is_repo {
+        o.push("- ${g.note}\n")
+    } else {
+        o.push("- Branch: `${g.branch}`\n")
+        o.push("- HEAD: `${g.head}` ${g.subject}\n")
+        if g.dirty() {
+            o.push("- Working tree: dirty (${g.staged} staged, ${g.unstaged} unstaged, ${g.untracked} untracked)\n")
+        } else {
+            o.push("- Working tree: clean\n")
+        }
+        if !g.diff_stat.is_empty() && limits.diff {
+            o.push("\n```\n")
+            o.push(clip(g.diff_stat, limits.diff_chars))
+            o.push("\n```\n")
+        }
+    }
+
+    if !s.last_assistant.trim().is_empty() && limits.assistant > 0 {
+        o.push("\n## Last assistant message\n\n")
+        o.push(quote_block(s.last_assistant, limits.assistant))
+    }
+
+    o.push("\n## Session health\n\n")
+    o.push("- Turns: ${b.turns} (${plural(s.prompts.len(), "user prompt")}, ${plural(s.assistant_msgs, "assistant message")})\n")
+    o.push("- Transcript size: ${fmt_size(s.bytes)}\n")
+    o.push("- Estimated tokens: ~${fmt_int(b.est_tokens)} (bytes / 4)\n")
+    if s.last_context_tokens > 0 { o.push("- Last reported context: ~${fmt_int(s.last_context_tokens)} tokens\n") }
+    if b.warnings.len() == 0 { o.push("- No size warnings.\n") }
+    for w in b.warnings { o.push("- WARNING: $w\n") }
+    o
+}
+
+pub fn git_tag(g: GitState, path: str) -> str {
+    for f in g.files {
+        if f.path == path || path.ends_with("/${f.path}") {
+            let code = f.code.clone()
+            if code == "??" { return " (untracked)" }
+            let staged = code.byte(0) != ' '
+            let unstaged = code.byte(1) != ' '
+            if staged && unstaged { return " (staged + unstaged)" }
+            if staged { return " (staged)" }
+            return " (modified)"
+        }
+    }
+    ""
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub goal: u64,
+    pub latest: u64,
+    pub constraints: u64,
+    pub files: u64,
+    pub checks: u64,
+    pub assistant: u64,
+    pub diff: bool,
+    pub diff_chars: u64,
+}
+
+pub fn Limits.full() -> Limits {
+    Limits { goal: 1500, latest: 1500, constraints: 20, files: 40, checks: 12, assistant: 800, diff: true, diff_chars: 1500 }
+}
+
+pub fn json_array_strings(items: Vec<str>) -> str {
+    let o = std.text.with_capacity(64)
+    o.push("[")
+    let first = true
+    for it in items {
+        if !first { o.push(", ") }
+        first = false
+        o.push(json_quote(it))
+    }
+    o.push("]")
+    o
+}
+
+pub fn render_json(s: Session, g: GitState, b: Brief, repo: str, max_chars: u64) -> str {
+    let o = std.text.with_capacity(4096)
+    o.push("{\n")
+    o.push("  \"schema\": \"handoff/v1\",\n")
+    o.push("  \"source\": {\n")
+    o.push("    \"agent\": ${json_quote(s.agent)},\n")
+    o.push("    \"session_path\": ${json_quote(s.path)},\n")
+    o.push("    \"session_id\": ${json_quote(s.id)},\n")
+    o.push("    \"session_cwd\": ${json_quote(s.cwd)},\n")
+    o.push("    \"repo\": ${json_quote(repo)},\n")
+    o.push("    \"last_record\": ${json_quote(s.ended)}\n")
+    o.push("  },\n")
+    o.push("  \"goal\": ${json_quote(clip(b.goal, 1500))},\n")
+    o.push("  \"latest_request\": ${json_quote(clip(b.latest, 1500))},\n")
+    o.push("  \"constraints\": ${json_array_strings(b.constraints)},\n")
+    o.push("  \"files_touched\": ${json_array_strings(b.files)},\n")
+    o.push("  \"verification\": [")
+    let first = true
+    for c in b.checks {
+        if !first { o.push(",") }
+        first = false
+        o.push("\n    {\"command\": ${json_quote(c.command)}, \"status\": ${json_quote(c.status)}}")
+    }
+    if !first { o.push("\n  ") }
+    o.push("],\n")
+    o.push("  \"failed_tool_calls\": ${b.failed_calls},\n")
+    o.push("  \"git\": {\n")
+    o.push("    \"is_repo\": ${g.is_repo},\n")
+    o.push("    \"branch\": ${json_quote(g.branch)},\n")
+    o.push("    \"head\": ${json_quote(g.head)},\n")
+    o.push("    \"subject\": ${json_quote(g.subject)},\n")
+    o.push("    \"dirty\": ${g.dirty()},\n")
+    o.push("    \"staged\": ${g.staged},\n")
+    o.push("    \"unstaged\": ${g.unstaged},\n")
+    o.push("    \"untracked\": ${g.untracked},\n")
+    let gf: Vec<str> = Vec.new()
+    for f in g.files { gf.push("${f.code} ${f.path}") }
+    o.push("    \"files\": ${json_array_strings(gf)},\n")
+    o.push("    \"diff_stat\": ${json_quote(g.diff_stat)}\n")
+    o.push("  },\n")
+    o.push("  \"health\": {\n")
+    o.push("    \"turns\": ${b.turns},\n")
+    o.push("    \"user_prompts\": ${s.prompts.len()},\n")
+    o.push("    \"assistant_messages\": ${s.assistant_msgs},\n")
+    o.push("    \"bytes\": ${s.bytes},\n")
+    o.push("    \"estimated_tokens\": ${b.est_tokens},\n")
+    o.push("    \"last_context_tokens\": ${s.last_context_tokens},\n")
+    o.push("    \"warnings\": ${json_array_strings(b.warnings)}\n")
+    o.push("  },\n")
+    o.push("  \"last_assistant_message\": ${json_quote(clip(s.last_assistant, 800))},\n")
+    let md = render_markdown(s, g, b, repo, "markdown", Limits.full())
+    let fitted = fit_markdown(s, g, b, repo, "markdown", max_chars)
+    let _ = md
+    o.push("  \"brief_markdown\": ${json_quote(fitted)}\n")
+    o.push("}\n")
+    o
+}
+
+/// Render markdown within max_chars by stepping limits down. 0 means unlimited.
+pub fn fit_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, max_chars: u64) -> str {
+    let steps = [
+        Limits.full(),
+        Limits { assistant: 0, diff_chars: 800, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 900, latest: 900, files: 25, constraints: 12, checks: 8, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 500, latest: 500, files: 15, constraints: 8, checks: 5, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 240, latest: 240, files: 8, constraints: 4, checks: 3, ..Limits.full() },
+    ]
+    let last = render_markdown(s, g, b, repo, to, Limits.full())
+    if max_chars == 0 { return last }
+    for lim in steps {
+        last = render_markdown(s, g, b, repo, to, lim)
+        if last.len() <= max_chars { return last }
+    }
+    // Hard cut on a line boundary, keeping the note inside the budget.
+    let note = "\n\n_(truncated to --max-chars)_\n"
+    if max_chars <= note.len() + 1 { return last[0..last.floor_char_boundary(max_chars)].clone() }
+    let budget = max_chars - note.len()
+    let cut = last.floor_char_boundary(budget)
+    let head = last[0..cut].clone()
+    let nl = head.rfind("\n") ?? cut
+    let kept = drop_dangling_headings(head[0..nl].clone())
+    "$kept$note"
+}
+
+/// Remove trailing blank lines and section headings left without any content under them.
+pub fn drop_dangling_headings(text: str) -> str {
+    let lines = text.lines()
+    let end = lines.len()
+    loop (e: u64 = end) {
+        if e == 0 { break "" }
+        let l = lines[e - 1].trim()
+        if l.is_empty() || l.starts_with("## ") {
+            continue(e - 1)
+        }
+        break std.text.join(lines.slice(0, e), "\n")
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "handoff"
+    version: "0.1.0"
+    entry: "handoff.main"
+    deps: [
+        Dep { name: "bsqlite", source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.22", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
