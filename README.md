@@ -173,7 +173,8 @@ These pipe forms follow each CLI's documented stdin behavior and were not execut
 - **Latest request**: the last substantive user prompt.
 - **Constraints**: user lines containing markers such as "don't", "do not", "never", "must", "keep", "avoid", "without", "should not", each prefixed with the user prompt turn it came from, for example `- [turn 3] Don't touch the migrations folder.`. Turns count substantive user prompts from 1 (the goal is turn 1). If the same line (after whitespace collapsing, case-sensitive) is repeated in a later prompt, it is listed once, at the later turn, so the list stays in turn order. This is keyword matching, so a line can be listed even when the marker is incidental.
 - **Files touched**: files edited, written, or patched by tool calls (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, Codex `apply_patch`, OpenCode `edit`/`write`/`patch`), made repo-relative, plus files currently dirty in git, tagged `(staged)`, `(modified)`, `(staged + unstaged)`, or `(untracked)`.
-- **Verification**: shell commands that look like tests, builds, or lints (`npm test`, `cargo test`, `pytest`, `go test`, `blood test`, `tsc`, `eslint`, ...), marked `passed`, `FAILED`, or `result unknown` from the tool result (`is_error`, Codex exit codes, OpenCode `status: error` or `metadata.exit`). A check followed by later file-modifying tool calls in the same session is marked `*(stale — N edit(s) after)*`, where N counts Edit, Write, MultiEdit, NotebookEdit, Codex `apply_patch`, and OpenCode `edit`/`write`/`patch` calls after it. Read-only calls such as `Read`, `Glob`, and `Grep`, and shell commands, are not counted. A later re-run of the check after those edits is fresh.
+- **Verification**: shell commands that look like tests, builds, or lints (`npm test`, `cargo test`, `pytest`, `go test`, `blood test`, `tsc`, `eslint`, ...), marked `passed`, `FAILED`, or `result unknown` from the tool result (`is_error`, Codex exit codes, OpenCode `status: error` or `metadata.exit`). A check followed by later file-modifying tool calls in the same session is marked `*(stale — N edit(s) after)*`, where N counts Edit, Write, MultiEdit, NotebookEdit, Codex `apply_patch`, and OpenCode `edit`/`write`/`patch` calls after it. Read-only calls such as `Read`, `Glob`, and `Grep`, and shell commands, are not counted. A later re-run of the check after those edits is fresh. When any tool call returned an error, the section also ends with `Tool calls that returned errors: N`.
+- **Dead ends**: failed tool calls that are not already listed as verification checks, such as a failed `npm install`, `curl`, migration script, `git apply`, or edit. Each line shows the 1-based call order, the command or tool name (plus edited files when there is no command), and a clipped error snippet. The section is omitted when there are none. Failed verification commands stay under Verification and are not repeated here. Markdown keeps the most recent dead ends when the brief is shortened.
 - **Git state**: branch, short HEAD and subject, clean/dirty with staged/unstaged/untracked counts, and `git diff --stat` for unstaged and staged changes. Non-git directories are reported as such.
 - **Session health**: turns (user prompts + assistant text messages), transcript size, estimated tokens (bytes / 4), the last provider-reported context size when the transcript records one, and warnings when the transcript is over ~100k estimated tokens or over 50 turns.
 
@@ -195,7 +196,19 @@ These pipe forms follow each CLI's documented stdin behavior and were not execut
 }
 ```
 
-The other fields are unchanged: `source`, `goal`, `latest_request`, `files_touched`, `failed_tool_calls`, `git`, `health`, `last_assistant_message`, and `brief_markdown` (the Markdown brief, honoring `--max-chars`).
+`failed_tool_calls` is still the total count of tool calls that returned errors. `dead_ends` lists the failed calls that are not verification checks:
+
+```json
+{
+  "failed_tool_calls": 3,
+  "dead_ends": [
+    {"tool": "Bash", "command": "npm install", "files": [], "detail": "npm ERR! code ERESOLVE unable to resolve dependency tree", "order": 1},
+    {"tool": "Edit", "command": "", "files": ["src/server.ts"], "detail": "old_string not found in file", "order": 2}
+  ]
+}
+```
+
+The other fields are unchanged: `source`, `goal`, `latest_request`, `files_touched`, `git`, `health`, `last_assistant_message`, and `brief_markdown` (the Markdown brief, honoring `--max-chars`).
 
 ## Supported formats
 

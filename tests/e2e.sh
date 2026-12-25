@@ -74,6 +74,8 @@ expect_contains "claude: constraint" "$OUT" "Don't change the public response sc
 expect_contains "claude: edited file, repo-relative" "$OUT" '- `src/rateLimit.ts` (staged)'
 expect_not_contains "claude: no absolute duplicate" "$OUT" "/work/api/src/rateLimit.ts"
 expect_contains "claude: failed verification" "$OUT" '- `npm test` — FAILED'
+expect_contains "claude: failed call counter" "$OUT" "Tool calls that returned errors: 1"
+expect_not_contains "claude: failed verification is not a dead end" "$OUT" "## Dead ends"
 expect_contains "claude: branch" "$OUT" '- Branch: `main`'
 expect_contains "claude: head subject" "$OUT" "initial api scaffold"
 expect_contains "claude: dirty counts" "$OUT" "dirty (1 staged, 2 unstaged, 1 untracked)"
@@ -106,7 +108,7 @@ expect_contains "opencode export: single prompt" "$OUT" "Same as the goal"
 
 echo "# targets"
 OUT=$("$BIN" --session "$FIX/claude-session.jsonl" --repo "$REPO" --to json)
-if python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema']=='handoff/v1'; assert d['source']['agent']=='claude'; assert d['verification'][0]['status']=='error'; assert d['git']['staged']==1" <<<"$OUT"; then ok "--to json is valid JSON with expected fields"; else bad "--to json"; fi
+if python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema']=='handoff/v1'; assert d['source']['agent']=='claude'; assert d['verification'][0]['status']=='error'; assert d['git']['staged']==1; assert d['failed_tool_calls']==1; assert d['dead_ends']==[]" <<<"$OUT"; then ok "--to json is valid JSON with expected fields"; else bad "--to json"; fi
 for t in claude codex opencode cursor; do
   A=$("$BIN" --session "$FIX/claude-session.jsonl" --repo "$REPO" --to markdown | sed -n 3p)
   Bt=$("$BIN" --session "$FIX/claude-session.jsonl" --repo "$REPO" --to $t | sed -n 3p)
@@ -296,6 +298,50 @@ d=json.load(sys.stdin)
 assert d['constraints'][0]['turn']==1 and d['constraints'][1]['turn']==2, d['constraints']
 assert d['verification'][0]['stale'] is False and d['verification'][0]['edits_after']==0
 " <<<"$OUT"; then ok "v0.2 json: claude fixture turns and fresh check"; else bad "v0.2 json claude fixture"; fi
+
+echo "# dead ends: failed non-verification tool calls"
+DEAD="$TMP/dead-ends.jsonl"
+python3 - "$DEAD" <<'PY'
+import json, sys
+recs = []
+def user(t):
+    recs.append({"type": "user", "cwd": "/work/api", "message": {"role": "user", "content": t}})
+def tool(i, name, inp, err=None):
+    recs.append({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": i, "name": name, "input": inp}]}})
+    result = {"type": "tool_result", "tool_use_id": i, "content": err if err is not None else "ok"}
+    if err is not None:
+        result["is_error"] = True
+    recs.append({"type": "user", "message": {"role": "user", "content": [result]}})
+user("Install deps, patch the server, then run tests.")
+tool("d1", "Bash", {"command": "npm install"}, "npm ERR! code ERESOLVE unable to resolve dependency tree")
+tool("d2", "Edit", {"file_path": "/work/api/src/server.ts"}, "old_string not found in file")
+tool("d3", "Bash", {"command": "curl https://example.invalid/health"}, "curl: (6) Could not resolve host")
+tool("d4", "Bash", {"command": "npm test"}, "FAIL src/server.test.ts burst")
+tool("d5", "Bash", {"command": "git status"})
+open(sys.argv[1], "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+OUT=$("$BIN" --session "$DEAD" --repo "$REPO")
+expect_contains "dead ends md: section" "$OUT" "## Dead ends"
+expect_contains "dead ends md: failed install" "$OUT" '- [call 1] `npm install` — npm ERR! code ERESOLVE unable to resolve dependency tree'
+expect_contains "dead ends md: failed edit" "$OUT" '- [call 2] Edit `src/server.ts` — old_string not found in file'
+expect_contains "dead ends md: failed curl" "$OUT" '- [call 3] `curl https://example.invalid/health` — curl: (6) Could not resolve host'
+expect_contains "dead ends md: failed verification stays in verification" "$OUT" '- `npm test` — FAILED'
+expect_contains "dead ends md: total failed counter kept" "$OUT" "Tool calls that returned errors: 4"
+DEAD_MD=$(python3 -c "import sys; t=sys.stdin.read(); print(t[t.find('## Dead ends'):t.find('## Git state')])" <<<"$OUT")
+expect_not_contains "dead ends md: npm test not duplicated" "$DEAD_MD" "npm test"
+OUT=$("$BIN" --session "$DEAD" --repo "$REPO" --to json)
+if python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['failed_tool_calls']==4, d['failed_tool_calls']
+ends=d['dead_ends']
+assert [x['command'] for x in ends]==['npm install','','curl https://example.invalid/health'], ends
+assert ends[0]['tool']=='Bash' and ends[0]['order']==1 and 'ERESOLVE' in ends[0]['detail']
+assert ends[1]['tool']=='Edit' and ends[1]['files']==['src/server.ts'] and ends[1]['order']==2
+assert ends[2]['order']==3
+assert all(x['command']!='npm test' for x in ends), ends
+assert d['verification'][0]['command']=='npm test' and d['verification'][0]['status']=='error'
+" <<<"$OUT"; then ok "dead ends json: non-verification failures listed, verification not duplicated"; else bad "dead ends json"; echo "$OUT" | head -40; fi
 
 echo
 echo "$PASS passed, $FAIL failed"

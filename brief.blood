@@ -17,12 +17,23 @@ pub struct Constraint {
     pub text: str,
 }
 
+/// A failed tool call that is not already listed as a verification check.
+pub struct DeadEnd {
+    pub tool: str,
+    pub command: str,
+    pub files: Vec<str>,
+    pub detail: str,
+    /// 1-based index of this call in the session's tool-call list.
+    pub order: u64,
+}
+
 pub struct Brief {
     pub goal: str,
     pub latest: str,
     pub constraints: Vec<Constraint>,
     pub files: Vec<str>,
     pub checks: Vec<Check>,
+    pub dead_ends: Vec<DeadEnd>,
     pub failed_calls: u64,
     pub est_tokens: u64,
     pub turns: u64,
@@ -131,8 +142,20 @@ pub fn edits_after_call(s: Session, i: u64) -> u64 {
     n
 }
 
+/// True when this call is already captured as a verification check.
+pub fn is_verification_call(c: ToolCall) -> bool {
+    !c.command.is_empty() && is_verification(c.command)
+}
+
+/// Repo-relative files recorded on a tool call, unique and in encounter order.
+pub fn call_files(c: ToolCall, repo: str, cwd: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for f in c.files { push_unique(mut out, relativize(relativize(f, repo), cwd)) }
+    out
+}
+
 pub fn extract_brief(s: Session, g: GitState, repo: str) -> Brief {
-    let b = Brief { goal: "", latest: "", constraints: Vec.new(), files: Vec.new(), checks: Vec.new(), failed_calls: 0, est_tokens: (s.bytes + 3) / 4, turns: s.turns(), warnings: Vec.new() }
+    let b = Brief { goal: "", latest: "", constraints: Vec.new(), files: Vec.new(), checks: Vec.new(), dead_ends: Vec.new(), failed_calls: 0, est_tokens: (s.bytes + 3) / 4, turns: s.turns(), warnings: Vec.new() }
     if s.prompts.len() > 0 {
         b.goal = s.prompts[0].text.clone()
         b.latest = s.prompts[s.prompts.len() - 1].text.clone()
@@ -149,10 +172,13 @@ pub fn extract_brief(s: Session, g: GitState, repo: str) -> Brief {
         let c = s.calls[ci]
         for f in c.files { push_unique(mut b.files, relativize(relativize(f, repo), s.cwd)) }
         if c.status == 2 { b.failed_calls = b.failed_calls + 1 }
-        if !c.command.is_empty() && is_verification(c.command) {
+        if is_verification_call(c) {
             let status = if c.status == 1 { "ok" } else if c.status == 2 { "error" } else { "unknown" }
             let edits_after = edits_after_call(s, ci)
             b.checks.push(Check { command: clip(one_line(c.command), 160), status, detail: if c.status == 2 { c.detail.clone() } else { "" }, stale: edits_after > 0, edits_after })
+        } else if c.status == 2 {
+            let command = if c.command.is_empty() { "" } else { clip(one_line(c.command), 160) }
+            b.dead_ends.push(DeadEnd { tool: c.name.clone(), command, files: call_files(c, repo, s.cwd), detail: clip(c.detail, 160), order: ci + 1 })
         }
     }
     for f in g.files { push_unique(mut b.files, f.path) }

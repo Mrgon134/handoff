@@ -89,6 +89,18 @@ pub fn render_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, li
     }
     if b.failed_calls > 0 { o.push("- Tool calls that returned errors: ${b.failed_calls}\n") }
 
+    if b.dead_ends.len() > 0 {
+        o.push("\n## Dead ends\n\n")
+        let dstart = if b.dead_ends.len() > limits.dead_ends { b.dead_ends.len() - limits.dead_ends } else { 0 }
+        if dstart > 0 { o.push("- ... $dstart earlier dead end(s) omitted\n") }
+        for i in dstart..b.dead_ends.len() {
+            let d = b.dead_ends[i]
+            o.push("- [call ${d.order}] ${dead_end_heading(d)}")
+            if !d.detail.is_empty() { o.push(" — ${clip(d.detail, 160)}") }
+            o.push("\n")
+        }
+    }
+
     o.push("\n## Git state\n\n")
     if !g.is_repo {
         o.push("- ${g.note}\n")
@@ -122,6 +134,19 @@ pub fn render_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, li
     o
 }
 
+/// Command when the call ran a shell, otherwise the tool name plus any edited files.
+pub fn dead_end_heading(d: DeadEnd) -> str {
+    if !d.command.is_empty() { return "`${d.command}`" }
+    let o = std.text.with_capacity(32)
+    if !d.tool.is_empty() { o.push(d.tool) }
+    for f in d.files {
+        if !o.is_empty() { o.push(" ") }
+        o.push("`$f`")
+    }
+    if o.is_empty() { return "tool call" }
+    o
+}
+
 pub fn git_tag(g: GitState, path: str) -> str {
     for f in g.files {
         if f.path == path || path.ends_with("/${f.path}") {
@@ -137,20 +162,20 @@ pub fn git_tag(g: GitState, path: str) -> str {
     ""
 }
 
-@derive(Copy)
 pub struct Limits {
     pub goal: u64,
     pub latest: u64,
     pub constraints: u64,
     pub files: u64,
     pub checks: u64,
+    pub dead_ends: u64,
     pub assistant: u64,
     pub diff: bool,
     pub diff_chars: u64,
 }
 
 pub fn Limits.full() -> Limits {
-    Limits { goal: 1500, latest: 1500, constraints: 20, files: 40, checks: 12, assistant: 800, diff: true, diff_chars: 1500 }
+    Limits { goal: 1500, latest: 1500, constraints: 20, files: 40, checks: 12, dead_ends: 8, assistant: 800, diff: true, diff_chars: 1500 }
 }
 
 pub fn json_array_strings(items: Vec<str>) -> str {
@@ -175,6 +200,20 @@ pub fn json_array_constraints(items: Vec<Constraint>) -> str {
         first = false
         o.push("{\"turn\": ${it.turn}, \"text\": ${json_quote(it.text)}}")
     }
+    o.push("]")
+    o
+}
+
+pub fn json_array_dead_ends(items: Vec<DeadEnd>) -> str {
+    let o = std.text.with_capacity(64)
+    o.push("[")
+    let first = true
+    for it in items {
+        if !first { o.push(",") }
+        first = false
+        o.push("\n    {\"tool\": ${json_quote(it.tool)}, \"command\": ${json_quote(it.command)}, \"files\": ${json_array_strings(it.files)}, \"detail\": ${json_quote(it.detail)}, \"order\": ${it.order}}")
+    }
+    if !first { o.push("\n  ") }
     o.push("]")
     o
 }
@@ -205,6 +244,7 @@ pub fn render_json(s: Session, g: GitState, b: Brief, repo: str, max_chars: u64)
     if !first { o.push("\n  ") }
     o.push("],\n")
     o.push("  \"failed_tool_calls\": ${b.failed_calls},\n")
+    o.push("  \"dead_ends\": ${json_array_dead_ends(b.dead_ends)},\n")
     o.push("  \"git\": {\n")
     o.push("    \"is_repo\": ${g.is_repo},\n")
     o.push("    \"branch\": ${json_quote(g.branch)},\n")
@@ -242,9 +282,9 @@ pub fn fit_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, max_c
     let steps = [
         Limits.full(),
         Limits { assistant: 0, diff_chars: 800, ..Limits.full() },
-        Limits { assistant: 0, diff: false, goal: 900, latest: 900, files: 25, constraints: 12, checks: 8, ..Limits.full() },
-        Limits { assistant: 0, diff: false, goal: 500, latest: 500, files: 15, constraints: 8, checks: 5, ..Limits.full() },
-        Limits { assistant: 0, diff: false, goal: 240, latest: 240, files: 8, constraints: 4, checks: 3, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 900, latest: 900, files: 25, constraints: 12, checks: 8, dead_ends: 5, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 500, latest: 500, files: 15, constraints: 8, checks: 5, dead_ends: 3, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 240, latest: 240, files: 8, constraints: 4, checks: 3, dead_ends: 2, ..Limits.full() },
     ]
     let last = render_markdown(s, g, b, repo, to, Limits.full())
     if max_chars == 0 { return last }
