@@ -152,6 +152,10 @@ fn claude_tool(id: str, name: str, input_json: str) -> str {
     "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"${id}\",\"name\":\"${name}\",\"input\":${input_json}}]}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"${id}\",\"content\":\"ok\"}]}}"
 }
 
+fn claude_tool_fail(id: str, name: str, input_json: str, err: str) -> str {
+    "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"${id}\",\"name\":\"${name}\",\"input\":${input_json}}]}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"${id}\",\"content\":${json_quote(err)},\"is_error\":true}]}}"
+}
+
 test "constraints carry the 1-based user prompt turn" {
     let lines: Vec<str> = [
         claude_user("Add migrations for billing. Don't touch the migrations folder."),
@@ -258,4 +262,77 @@ test "codex apply_patch and opencode patch parts count as edits" {
         assert sb.checks[0].stale
         assert sb.checks[0].edits_after == 1
     }
+}
+
+test "failed non-verification calls become dead ends" {
+    let lines: Vec<str> = [
+        claude_user("Install deps and patch the server."),
+        claude_tool_fail("t1", "Bash", "{\"command\":\"npm install\"}", "npm ERR! code ERESOLVE unable to resolve dependency tree"),
+        claude_tool_fail("t2", "Edit", "{\"file_path\":\"/work/api/src/server.ts\"}", "old_string not found in file"),
+        claude_tool_fail("t3", "Bash", "{\"command\":\"npm test\"}", "FAIL src/server.test.ts burst"),
+        claude_tool("t4", "Bash", "{\"command\":\"git status\"}"),
+    ]
+    let s = parse_transcript("m.jsonl", std.text.join(lines, "\n"), "claude")
+    assert s.calls.len() == 4
+    let b = extract_brief(s, no_git(), "/work/api")
+    assert b.failed_calls == 3
+    assert b.checks.len() == 1
+    assert b.checks[0].command == "npm test"
+    assert b.checks[0].status == "error"
+    assert b.dead_ends.len() == 2
+    assert b.dead_ends[0].tool == "Bash"
+    assert b.dead_ends[0].command == "npm install"
+    assert b.dead_ends[0].detail.contains("ERESOLVE")
+    assert b.dead_ends[0].order == 1
+    assert b.dead_ends[1].tool == "Edit"
+    assert b.dead_ends[1].command == ""
+    assert b.dead_ends[1].files[0] == "src/server.ts"
+    assert b.dead_ends[1].detail.contains("old_string not found")
+    assert b.dead_ends[1].order == 2
+    let md = render_markdown(s, no_git(), b, "/work/api", "markdown", Limits.full())
+    assert md.contains("## Dead ends")
+    assert md.contains("- [call 1] `npm install` — npm ERR! code ERESOLVE unable to resolve dependency tree")
+    assert md.contains("- [call 2] Edit `src/server.ts` — old_string not found in file")
+    assert md.contains("- `npm test` — FAILED")
+    assert md.contains("- Tool calls that returned errors: 3")
+    // Failed verification stays in Verification and is not repeated under Dead ends.
+    assert !md.contains("[call 3] `npm test`")
+    let js = render_json(s, no_git(), b, "/work/api", 0)
+    assert js.contains("\"failed_tool_calls\": 3")
+    assert js.contains("\"tool\": \"Bash\", \"command\": \"npm install\"")
+    assert js.contains("\"tool\": \"Edit\", \"command\": \"\"")
+    assert js.contains("\"order\": 1")
+    assert js.contains("\"order\": 2")
+    assert !js.contains("\"command\": \"npm test\", \"files\"")
+}
+
+test "sessions without failed non-verification calls omit dead ends" {
+    provide { std.sys.Host } {
+        let s = parse_transcript("fixtures/claude-session.jsonl", read_lossy("fixtures/claude-session.jsonl"), "")
+        let b = extract_brief(s, no_git(), "/work/api")
+        assert b.failed_calls == 1
+        assert b.checks.len() == 1
+        assert b.dead_ends.len() == 0
+        let md = render_markdown(s, no_git(), b, "/work/api", "markdown", Limits.full())
+        assert !md.contains("## Dead ends")
+        assert md.contains("- Tool calls that returned errors: 1")
+        let js = render_json(s, no_git(), b, "/work/api", 0)
+        assert js.contains("\"dead_ends\": []")
+        assert js.contains("\"failed_tool_calls\": 1")
+    }
+}
+
+test "dead ends keep the most recent failures when capped" {
+    let lines: Vec<str> = [claude_user("Retry the install.")]
+    lines.push(claude_tool_fail("t1", "Bash", "{\"command\":\"npm install left-pad\"}", "first fail"))
+    lines.push(claude_tool_fail("t2", "Bash", "{\"command\":\"npm install lodash\"}", "second fail"))
+    lines.push(claude_tool_fail("t3", "Bash", "{\"command\":\"curl https://example.invalid\"}", "third fail"))
+    let s = parse_transcript("m.jsonl", std.text.join(lines, "\n"), "claude")
+    let b = extract_brief(s, no_git(), "/work/api")
+    assert b.dead_ends.len() == 3
+    let md = render_markdown(s, no_git(), b, "/work/api", "markdown", Limits { dead_ends: 2, ..Limits.full() })
+    assert md.contains("- ... 1 earlier dead end(s) omitted")
+    assert !md.contains("npm install left-pad")
+    assert md.contains("`npm install lodash`")
+    assert md.contains("`curl https://example.invalid`")
 }
