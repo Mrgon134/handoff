@@ -54,7 +54,7 @@ unset XDG_DATA_HOME CODEX_HOME CLAUDE_CONFIG_DIR
 echo "# help and version"
 OUT=$("$BIN" --help); expect_contains "--help shows usage" "$OUT" "USAGE"
 OUT=$("$BIN" -h); expect_contains "-h shows usage" "$OUT" "--max-chars"
-OUT=$("$BIN" --version); expect_eq "--version" "$OUT" "handoff 0.1.0"
+OUT=$("$BIN" --version); expect_eq "--version" "$OUT" "handoff 0.2.0"
 "$BIN" --bogus >/dev/null 2>&1; expect_eq "unknown flag exits 2" "$?" "2"
 "$BIN" frobnicate >/dev/null 2>&1; expect_eq "unknown subcommand exits 2" "$?" "2"
 "$BIN" --from vim --session "$FIX/claude-session.jsonl" >/dev/null 2>&1; expect_eq "invalid --from exits 2" "$?" "2"
@@ -247,6 +247,55 @@ expect_contains "discovery still lists good databases" "$OUT" "2 sessions, newes
 OUT=$("$BIN" list --repo "$REPO")
 expect_contains "existing stores still list 3 sessions" "$OUT" "3 sessions, newest first."
 
+
+echo "# v0.2: turn-tagged constraints and stale verification"
+V2="$TMP/v02.jsonl"
+python3 - "$V2" <<'PY'
+import json, sys
+recs = []
+def user(t):
+    recs.append({"type": "user", "cwd": "/work/api", "message": {"role": "user", "content": t}})
+def tool(i, name, inp):
+    recs.append({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": i, "name": name, "input": inp}]}})
+    recs.append({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": i, "content": "ok"}]}})
+user("Add billing migrations.\n- Don't touch the migrations folder.")
+tool("a1", "Bash", {"command": "npm test"})
+tool("a2", "Read", {"file_path": "/work/api/src/a.ts"})
+tool("a3", "Edit", {"file_path": "/work/api/src/a.ts"})
+tool("a4", "Write", {"file_path": "/work/api/src/b.ts", "content": "x"})
+user("Keep the public API stable.")
+tool("a5", "Bash", {"command": "npm test"})
+tool("a6", "Grep", {"pattern": "foo"})
+user("No need to avoid the migrations folder now.")
+user("Don't touch the migrations folder.")
+open(sys.argv[1], "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+OUT=$("$BIN" --session "$V2" --repo "$REPO")
+expect_not_contains "v0.2 md: first occurrence folded into its latest repeat" "$OUT" "[turn 1]"
+expect_contains "v0.2 md: later constraint keeps chronology" "$OUT" "- [turn 2] Keep the public API stable."
+expect_contains "v0.2 md: lifted constraint shown at its turn" "$OUT" "- [turn 3] No need to avoid the migrations folder now."
+expect_contains "v0.2 md: repeated constraint keeps latest turn" "$OUT" "- [turn 4] Don't touch the migrations folder."
+STALE_LINES=$(grep -c 'stale —' <<<"$OUT")
+expect_eq "v0.2 md: only the earlier check is stale (Read/Grep do not count)" "$STALE_LINES" "1"
+expect_contains "v0.2 md: earlier check stale after 2 edits" "$OUT" '- `npm test` — passed *(stale — 2 edit(s) after)*'
+expect_contains "v0.2 md: re-run after edits is fresh" "$OUT" '- `npm test` — passed
+'
+OUT=$("$BIN" --session "$V2" --repo "$REPO" --to json)
+if python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+c=d['constraints']
+assert [(x['turn'],x['text']) for x in c]==[(2,'Keep the public API stable.'),(3,'No need to avoid the migrations folder now.'),(4,\"Don't touch the migrations folder.\")], c
+v=d['verification']
+assert [(x['stale'],x['edits_after']) for x in v]==[(True,2),(False,0)], v
+" <<<"$OUT"; then ok "v0.2 json: constraints carry turn, verification carries stale/edits_after"; else bad "v0.2 json fields"; echo "$OUT" | head -30; fi
+OUT=$("$BIN" --session "$FIX/claude-session.jsonl" --repo "$REPO" --to json)
+if python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['constraints'][0]['turn']==1 and d['constraints'][1]['turn']==2, d['constraints']
+assert d['verification'][0]['stale'] is False and d['verification'][0]['edits_after']==0
+" <<<"$OUT"; then ok "v0.2 json: claude fixture turns and fresh check"; else bad "v0.2 json claude fixture"; fi
 
 echo
 echo "$PASS passed, $FAIL failed"

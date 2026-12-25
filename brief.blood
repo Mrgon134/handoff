@@ -5,12 +5,22 @@ pub struct Check {
     /// "ok", "error", or "unknown"
     pub status: str,
     pub detail: str,
+    /// True when at least one file-modifying tool call comes after this check in the session.
+    pub stale: bool,
+    /// Number of file-modifying tool calls after this check.
+    pub edits_after: u64,
+}
+
+/// A user constraint line with the 1-based user prompt turn it was stated in.
+pub struct Constraint {
+    pub turn: u64,
+    pub text: str,
 }
 
 pub struct Brief {
     pub goal: str,
     pub latest: str,
-    pub constraints: Vec<str>,
+    pub constraints: Vec<Constraint>,
     pub files: Vec<str>,
     pub checks: Vec<Check>,
     pub failed_calls: u64,
@@ -87,25 +97,62 @@ pub fn relativize(path: str, repo: str) -> str {
     path.clone()
 }
 
+/// Record a constraint. When the same text (after whitespace collapsing) was seen before,
+/// drop the earlier copy and keep this later turn, so the list stays in turn order.
+pub fn remember_constraint(mut items: Vec<Constraint>, turn: u64, text: str) {
+    let t = one_line(text)
+    if t.is_empty() { return }
+    let kept: Vec<Constraint> = Vec.new()
+    for i in 0..items.len() {
+        if items[i].text != t {
+            kept.push(Constraint { turn: items[i].turn, text: items[i].text.clone() })
+        }
+    }
+    kept.push(Constraint { turn, text: t })
+    items.clear()
+    for c in kept { items.push(Constraint { turn: c.turn, text: c.text.clone() }) }
+}
+
+/// True when a tool call edits, writes, creates, or patches files.
+/// Parsers fill ToolCall.files only for edit tools (Edit, Write, MultiEdit, NotebookEdit,
+/// apply_patch, patch, ...), so Read, Glob, Grep, and shell commands are not counted,
+/// even when a shell command happens to write a file.
+pub fn is_file_mutating_call(c: ToolCall) -> bool {
+    if is_edit_tool(c.name) { return true }
+    c.files.len() > 0
+}
+
+/// Count file-modifying tool calls strictly after index i in s.calls.
+pub fn edits_after_call(s: Session, i: u64) -> u64 {
+    let n = 0
+    for j in (i + 1)..s.calls.len() {
+        if is_file_mutating_call(s.calls[j]) { n = n + 1 }
+    }
+    n
+}
+
 pub fn extract_brief(s: Session, g: GitState, repo: str) -> Brief {
     let b = Brief { goal: "", latest: "", constraints: Vec.new(), files: Vec.new(), checks: Vec.new(), failed_calls: 0, est_tokens: (s.bytes + 3) / 4, turns: s.turns(), warnings: Vec.new() }
     if s.prompts.len() > 0 {
         b.goal = s.prompts[0].text.clone()
         b.latest = s.prompts[s.prompts.len() - 1].text.clone()
     }
-    for p in s.prompts {
-        for line in p.text.lines() {
+    for pi in 0..s.prompts.len() {
+        let turn = pi + 1
+        for line in s.prompts[pi].text.lines() {
             let l = strip_list_marker(line)
             if l.len() < 4 || l.len() > 400 { continue }
-            if has_constraint_marker(l) { push_unique(mut b.constraints, one_line(l)) }
+            if has_constraint_marker(l) { remember_constraint(mut b.constraints, turn, l) }
         }
     }
-    for c in s.calls {
+    for ci in 0..s.calls.len() {
+        let c = s.calls[ci]
         for f in c.files { push_unique(mut b.files, relativize(relativize(f, repo), s.cwd)) }
         if c.status == 2 { b.failed_calls = b.failed_calls + 1 }
         if !c.command.is_empty() && is_verification(c.command) {
             let status = if c.status == 1 { "ok" } else if c.status == 2 { "error" } else { "unknown" }
-            b.checks.push(Check { command: clip(one_line(c.command), 160), status, detail: if c.status == 2 { c.detail.clone() } else { "" } })
+            let edits_after = edits_after_call(s, ci)
+            b.checks.push(Check { command: clip(one_line(c.command), 160), status, detail: if c.status == 2 { c.detail.clone() } else { "" }, stale: edits_after > 0, edits_after })
         }
     }
     for f in g.files { push_unique(mut b.files, f.path) }

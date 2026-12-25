@@ -40,8 +40,8 @@ Handoff brief from a previous coding-agent session.
 
 ## Constraints
 
-- Add a token-bucket rate limiter to the public API in src/server.ts. Don't change the public response schema, and keep the existing tests passing.
-- Fix the failing burst test. Never disable tests to make them pass.
+- [turn 1] Add a token-bucket rate limiter to the public API in src/server.ts. Don't change the public response schema, and keep the existing tests passing.
+- [turn 2] Fix the failing burst test. Never disable tests to make them pass.
 
 ## Files touched
 
@@ -148,7 +148,7 @@ Everything runs locally. No network access and no LLM calls.
 | `--repo <dir>` | Repo to match sessions against and to snapshot with git. Default: current directory (`$PWD`). |
 | `--out <file>` | Write the brief to a file. The confirmation goes to stderr. |
 | `--max-chars <n>` | Maximum brief size in bytes (default 6000, `0` = unlimited). The brief is first shortened section by section; if still too long it is cut at a line boundary and ends with `_(truncated to --max-chars)_`. For `--to json`, the limit applies to the embedded `brief_markdown`. |
-| `-h`, `--help`, `-V`, `--version` | Help and version (`handoff 0.1.0`). |
+| `-h`, `--help`, `-V`, `--version` | Help and version (`handoff 0.2.0`). |
 
 Exit codes: `0` success, `1` runtime problem (no session found, missing file, undetectable format, unwritable output), `2` usage error (unknown flag, invalid value).
 
@@ -171,11 +171,31 @@ These pipe forms follow each CLI's documented stdin behavior and were not execut
 
 - **Goal**: the first substantive user prompt, with injected blocks such as `<system-reminder>` and `<environment_context>` removed. Meta records, sidechains, and local-command caveats are skipped.
 - **Latest request**: the last substantive user prompt.
-- **Constraints**: user lines containing markers such as "don't", "do not", "never", "must", "keep", "avoid", "without", "should not". This is keyword matching, so a line can be listed even when the marker is incidental.
+- **Constraints**: user lines containing markers such as "don't", "do not", "never", "must", "keep", "avoid", "without", "should not", each prefixed with the user prompt turn it came from, for example `- [turn 3] Don't touch the migrations folder.`. Turns count substantive user prompts from 1 (the goal is turn 1). If the same line (after whitespace collapsing, case-sensitive) is repeated in a later prompt, it is listed once, at the later turn, so the list stays in turn order. This is keyword matching, so a line can be listed even when the marker is incidental.
 - **Files touched**: files edited, written, or patched by tool calls (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, Codex `apply_patch`, OpenCode `edit`/`write`/`patch`), made repo-relative, plus files currently dirty in git, tagged `(staged)`, `(modified)`, `(staged + unstaged)`, or `(untracked)`.
-- **Verification**: shell commands that look like tests, builds, or lints (`npm test`, `cargo test`, `pytest`, `go test`, `blood test`, `tsc`, `eslint`, ...), marked `passed`, `FAILED`, or `result unknown` from the tool result (`is_error`, Codex exit codes, OpenCode `status: error` or `metadata.exit`).
+- **Verification**: shell commands that look like tests, builds, or lints (`npm test`, `cargo test`, `pytest`, `go test`, `blood test`, `tsc`, `eslint`, ...), marked `passed`, `FAILED`, or `result unknown` from the tool result (`is_error`, Codex exit codes, OpenCode `status: error` or `metadata.exit`). A check followed by later file-modifying tool calls in the same session is marked `*(stale — N edit(s) after)*`, where N counts Edit, Write, MultiEdit, NotebookEdit, Codex `apply_patch`, and OpenCode `edit`/`write`/`patch` calls after it. Read-only calls such as `Read`, `Glob`, and `Grep`, and shell commands, are not counted. A later re-run of the check after those edits is fresh.
 - **Git state**: branch, short HEAD and subject, clean/dirty with staged/unstaged/untracked counts, and `git diff --stat` for unstaged and staged changes. Non-git directories are reported as such.
 - **Session health**: turns (user prompts + assistant text messages), transcript size, estimated tokens (bytes / 4), the last provider-reported context size when the transcript records one, and warnings when the transcript is over ~100k estimated tokens or over 50 turns.
+
+## JSON output
+
+`--to json` prints one `handoff/v1` object. Since 0.2.0, `constraints` is an array of objects instead of strings, and each `verification` entry carries `stale` and `edits_after`:
+
+```json
+{
+  "schema": "handoff/v1",
+  "constraints": [
+    {"turn": 1, "text": "Don't touch the migrations folder."},
+    {"turn": 4, "text": "No need to avoid the migrations folder now."}
+  ],
+  "verification": [
+    {"command": "npm test", "status": "ok", "stale": true, "edits_after": 2},
+    {"command": "npm test", "status": "ok", "stale": false, "edits_after": 0}
+  ]
+}
+```
+
+The other fields are unchanged: `source`, `goal`, `latest_request`, `files_touched`, `failed_tool_calls`, `git`, `health`, `last_assistant_message`, and `brief_markdown` (the Markdown brief, honoring `--max-chars`).
 
 ## Supported formats
 
@@ -212,7 +232,8 @@ The large transcript is a generated Claude Code-style JSONL: 20,000 lines, 11,24
 - OpenCode SQLite support covers `opencode.db` and `opencode-<channel>.db`. A database that is corrupt, empty of sessions, or missing both session tables is skipped during discovery and reported as an error when passed with `--session`.
 - Codex rollouts compressed by Codex itself (`rollout-*.jsonl.zst`) are not read. Decompress them first, or pass a plain `.jsonl`.
 - Claude Code subagent transcripts (`<session>/subagents/*.jsonl`) are not discovered.
-- Constraint and verification detection are keyword heuristics, not semantic analysis.
+- Constraint and verification detection are keyword heuristics, not semantic analysis. Turn tags show when each constraint was stated, but a later constraint that contradicts or lifts an earlier one does not remove it; both stay listed, and the receiving agent has to compare their turns.
+- Staleness counts file-modifying tool calls recorded in the session after each check. It does not record the git commit each check ran against, and it does not see edits made through shell commands (redirects, `sed -i`, formatters, `git checkout`) or edits made outside the session. Failed edit calls are counted too.
 - Estimated tokens are `bytes / 4`, a rough size signal, not a tokenizer count.
 - Timestamps in `list` are shown in UTC.
 - The default repo directory comes from `$PWD`. If `PWD` is unset, pass `--repo`.
