@@ -54,7 +54,7 @@ pub fn render_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, li
     let shown = 0
     for c in b.constraints {
         if shown >= limits.constraints { break }
-        o.push("- ${one_line(c)}\n")
+        o.push("- [turn ${c.turn}] ${one_line(c.text)}\n")
         shown = shown + 1
     }
     if b.constraints.len() > limits.constraints {
@@ -83,7 +83,8 @@ pub fn render_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, li
     for i in start..b.checks.len() {
         let c = b.checks[i]
         let mark = if c.status == "ok" { "passed" } else if c.status == "error" { "FAILED" } else { "result unknown" }
-        o.push("- `${c.command}` — $mark\n")
+        let stale = if c.stale { " *(stale — ${c.edits_after} edit(s) after)*" } else { "" }
+        o.push("- `${c.command}` — $mark$stale\n")
         if !c.detail.is_empty() { o.push("  - ${clip(c.detail, 160)}\n") }
     }
     if b.failed_calls > 0 { o.push("- Tool calls that returned errors: ${b.failed_calls}\n") }
@@ -165,6 +166,19 @@ pub fn json_array_strings(items: Vec<str>) -> str {
     o
 }
 
+pub fn json_array_constraints(items: Vec<Constraint>) -> str {
+    let o = std.text.with_capacity(64)
+    o.push("[")
+    let first = true
+    for it in items {
+        if !first { o.push(", ") }
+        first = false
+        o.push("{\"turn\": ${it.turn}, \"text\": ${json_quote(it.text)}}")
+    }
+    o.push("]")
+    o
+}
+
 pub fn render_json(s: Session, g: GitState, b: Brief, repo: str, max_chars: u64) -> str {
     let o = std.text.with_capacity(4096)
     o.push("{\n")
@@ -179,14 +193,14 @@ pub fn render_json(s: Session, g: GitState, b: Brief, repo: str, max_chars: u64)
     o.push("  },\n")
     o.push("  \"goal\": ${json_quote(clip(b.goal, 1500))},\n")
     o.push("  \"latest_request\": ${json_quote(clip(b.latest, 1500))},\n")
-    o.push("  \"constraints\": ${json_array_strings(b.constraints)},\n")
+    o.push("  \"constraints\": ${json_array_constraints(b.constraints)},\n")
     o.push("  \"files_touched\": ${json_array_strings(b.files)},\n")
     o.push("  \"verification\": [")
     let first = true
     for c in b.checks {
         if !first { o.push(",") }
         first = false
-        o.push("\n    {\"command\": ${json_quote(c.command)}, \"status\": ${json_quote(c.status)}}")
+        o.push("\n    {\"command\": ${json_quote(c.command)}, \"status\": ${json_quote(c.status)}, \"stale\": ${c.stale}, \"edits_after\": ${c.edits_after}}")
     }
     if !first { o.push("\n  ") }
     o.push("],\n")

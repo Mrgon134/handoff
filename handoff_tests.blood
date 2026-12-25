@@ -139,3 +139,123 @@ test "database session references split on the last hash" {
     assert c.0 == "notes#1.jsonl"
     assert c.1 == ""
 }
+
+fn no_git() -> GitState {
+    GitState { is_repo: false, root: "", branch: "", head: "", subject: "", files: Vec.new(), staged: 0, unstaged: 0, untracked: 0, diff_stat: "", note: "not a git repository" }
+}
+
+fn claude_user(text: str) -> str {
+    "{\"type\":\"user\",\"cwd\":\"/work/api\",\"message\":{\"role\":\"user\",\"content\":${json_quote(text)}}}"
+}
+
+fn claude_tool(id: str, name: str, input_json: str) -> str {
+    "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"${id}\",\"name\":\"${name}\",\"input\":${input_json}}]}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"${id}\",\"content\":\"ok\"}]}}"
+}
+
+test "constraints carry the 1-based user prompt turn" {
+    let lines: Vec<str> = [
+        claude_user("Add migrations for billing. Don't touch the migrations folder."),
+        claude_tool("t1", "Read", "{\"file_path\":\"/work/api/src/a.ts\"}"),
+        claude_user("Also add an index."),
+        claude_user("Keep the public API stable."),
+        claude_user("No need to avoid the migrations folder now."),
+        claude_user("Add migrations for billing. Don't touch the migrations folder."),
+    ]
+    let s = parse_transcript("m.jsonl", std.text.join(lines, "\n"), "claude")
+    assert s.prompts.len() == 5
+    let b = extract_brief(s, no_git(), "/work/api")
+    assert b.constraints.len() == 3
+    assert b.constraints[0].turn == 3
+    assert b.constraints[0].text == "Keep the public API stable."
+    assert b.constraints[1].turn == 4
+    assert b.constraints[1].text == "No need to avoid the migrations folder now."
+    // Repeated identical text keeps the latest turn and moves to that position.
+    assert b.constraints[2].turn == 5
+    assert b.constraints[2].text == "Add migrations for billing. Don't touch the migrations folder."
+    let md = render_markdown(s, no_git(), b, "/work/api", "markdown", Limits.full())
+    assert md.contains("- [turn 3] Keep the public API stable.")
+    assert md.contains("- [turn 4] No need to avoid the migrations folder now.")
+    assert md.contains("- [turn 5] Add migrations for billing. Don't touch the migrations folder.")
+    assert !md.contains("[turn 1]")
+    let js = render_json(s, no_git(), b, "/work/api", 0)
+    assert js.contains("\"constraints\": [{\"turn\": 3, \"text\": \"Keep the public API stable.\"}, {\"turn\": 4, \"text\": \"No need to avoid the migrations folder now.\"}")
+}
+
+test "read-only calls after a check do not mark it stale" {
+    let lines: Vec<str> = [
+        claude_user("Fix the bug."),
+        claude_tool("t1", "Edit", "{\"file_path\":\"/work/api/src/a.ts\"}"),
+        claude_tool("t2", "Bash", "{\"command\":\"npm test\"}"),
+        claude_tool("t3", "Read", "{\"file_path\":\"/work/api/src/a.ts\"}"),
+        claude_tool("t4", "Grep", "{\"pattern\":\"foo\",\"path\":\"/work/api/src\"}"),
+        claude_tool("t5", "Glob", "{\"pattern\":\"**/*.ts\"}"),
+        claude_tool("t6", "Bash", "{\"command\":\"git status\"}"),
+    ]
+    let s = parse_transcript("m.jsonl", std.text.join(lines, "\n"), "claude")
+    assert s.calls.len() == 6
+    assert !is_file_mutating_call(s.calls[2])
+    assert !is_file_mutating_call(s.calls[3])
+    let b = extract_brief(s, no_git(), "/work/api")
+    assert b.checks.len() == 1
+    assert !b.checks[0].stale
+    assert b.checks[0].edits_after == 0
+    let md = render_markdown(s, no_git(), b, "/work/api", "markdown", Limits.full())
+    assert md.contains("- `npm test` — passed\n")
+    assert !md.contains("stale")
+    let js = render_json(s, no_git(), b, "/work/api", 0)
+    assert js.contains("{\"command\": \"npm test\", \"status\": \"ok\", \"stale\": false, \"edits_after\": 0}")
+}
+
+test "edits after a check mark it stale with the edit count" {
+    let lines: Vec<str> = [
+        claude_user("Fix the bug."),
+        claude_tool("t1", "Bash", "{\"command\":\"npm test\"}"),
+        claude_tool("t2", "Read", "{\"file_path\":\"/work/api/src/a.ts\"}"),
+        claude_tool("t3", "Edit", "{\"file_path\":\"/work/api/src/a.ts\"}"),
+        claude_tool("t4", "Write", "{\"file_path\":\"/work/api/src/b.ts\",\"content\":\"x\"}"),
+        claude_tool("t5", "Grep", "{\"pattern\":\"foo\"}"),
+    ]
+    let s = parse_transcript("m.jsonl", std.text.join(lines, "\n"), "claude")
+    let b = extract_brief(s, no_git(), "/work/api")
+    assert b.checks.len() == 1
+    assert b.checks[0].stale
+    assert b.checks[0].edits_after == 2
+    let md = render_markdown(s, no_git(), b, "/work/api", "markdown", Limits.full())
+    assert md.contains("- `npm test` — passed *(stale — 2 edit(s) after)*")
+    let js = render_json(s, no_git(), b, "/work/api", 0)
+    assert js.contains("\"stale\": true, \"edits_after\": 2")
+}
+
+test "earlier check is stale while a re-run after the edit is fresh" {
+    let lines: Vec<str> = [
+        claude_user("Fix the bug."),
+        claude_tool("t1", "Bash", "{\"command\":\"cargo test\"}"),
+        claude_tool("t2", "MultiEdit", "{\"file_path\":\"/work/api/src/lib.rs\",\"edits\":[]}"),
+        claude_tool("t3", "Bash", "{\"command\":\"cargo test\"}"),
+        claude_tool("t4", "Read", "{\"file_path\":\"/work/api/src/lib.rs\"}"),
+    ]
+    let s = parse_transcript("m.jsonl", std.text.join(lines, "\n"), "claude")
+    let b = extract_brief(s, no_git(), "/work/api")
+    assert b.checks.len() == 2
+    assert b.checks[0].stale
+    assert b.checks[0].edits_after == 1
+    assert !b.checks[1].stale
+    assert b.checks[1].edits_after == 0
+}
+
+test "codex apply_patch and opencode patch parts count as edits" {
+    provide { std.sys.Host } {
+        let c = parse_transcript("fixtures/codex-session.jsonl", read_lossy("fixtures/codex-session.jsonl"), "")
+        assert is_file_mutating_call(c.calls[1])
+        assert !is_file_mutating_call(c.calls[0])
+        let cb = extract_brief(c, no_git(), "/work/api")
+        assert cb.checks.len() == 1
+        assert !cb.checks[0].stale
+        let st = parse_transcript("ses", opencode_session_text("fixtures/opencode/storage", "fixtures/opencode/storage/session/proj1/ses_01.json"), "opencode")
+        let sb = extract_brief(st, no_git(), "/work/api")
+        assert sb.checks.len() == 1
+        // The OpenCode patch part comes after "bun test upload".
+        assert sb.checks[0].stale
+        assert sb.checks[0].edits_after == 1
+    }
+}
