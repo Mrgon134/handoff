@@ -17,6 +17,21 @@ pub struct Constraint {
     pub text: str,
 }
 
+/// An explicit DECISION: or REJECTED: line from a user prompt or assistant message.
+pub struct Decision {
+    /// "decision" or "rejected"
+    pub kind: str,
+    /// "user" or "assistant"
+    pub speaker: str,
+    /// 1-based conversation turn (user prompts and assistant text messages).
+    pub turn: u64,
+    pub text: str,
+    /// Source session path, the same value shown in the brief's Source section.
+    pub session: str,
+    /// Jump-back reference: "<session>#turn-<N>".
+    pub reference: str,
+}
+
 /// A failed tool call that is not already listed as a verification check.
 pub struct DeadEnd {
     pub tool: str,
@@ -31,6 +46,7 @@ pub struct Brief {
     pub goal: str,
     pub latest: str,
     pub constraints: Vec<Constraint>,
+    pub decisions: Vec<Decision>,
     pub files: Vec<str>,
     pub checks: Vec<Check>,
     pub dead_ends: Vec<DeadEnd>,
@@ -101,6 +117,29 @@ pub fn strip_list_marker(line: str) -> str {
     s
 }
 
+/// If `line` is an explicit decision marker after stripping list bullets/numbering,
+/// return ("decision"|"rejected", cleaned text). Otherwise return ("", "").
+pub fn parse_decision_line(line: str) -> (str, str) {
+    let l = strip_list_marker(line)
+    let low = lower(l)
+    let kind = if low.starts_with("decision:") { "decision" } else if low.starts_with("rejected:") { "rejected" } else { "" }
+    if kind.is_empty() { return ("", "") }
+    let prefix_len = if kind == "decision" { "decision:".len() } else { "rejected:".len() }
+    if prefix_len > l.len() { return ("", "") }
+    let text = one_line(l[prefix_len..l.len()])
+    if text.is_empty() { return ("", "") }
+    (kind, clip(text, 400))
+}
+
+pub fn is_decision_line(line: str) -> bool {
+    let parsed = parse_decision_line(line)
+    !parsed.0.is_empty()
+}
+
+pub fn decision_ref(session: str, turn: u64) -> str {
+    "$session#turn-$turn"
+}
+
 /// Make a path repo-relative when it sits inside the repo.
 pub fn relativize(path: str, repo: str) -> str {
     let r = norm_dir(repo)
@@ -155,7 +194,7 @@ pub fn call_files(c: ToolCall, repo: str, cwd: str) -> Vec<str> {
 }
 
 pub fn extract_brief(s: Session, g: GitState, repo: str) -> Brief {
-    let b = Brief { goal: "", latest: "", constraints: Vec.new(), files: Vec.new(), checks: Vec.new(), dead_ends: Vec.new(), failed_calls: 0, est_tokens: (s.bytes + 3) / 4, turns: s.turns(), warnings: Vec.new() }
+    let b = Brief { goal: "", latest: "", constraints: Vec.new(), decisions: Vec.new(), files: Vec.new(), checks: Vec.new(), dead_ends: Vec.new(), failed_calls: 0, est_tokens: (s.bytes + 3) / 4, turns: s.turns(), warnings: Vec.new() }
     if s.prompts.len() > 0 {
         b.goal = s.prompts[0].text.clone()
         b.latest = s.prompts[s.prompts.len() - 1].text.clone()
@@ -163,9 +202,26 @@ pub fn extract_brief(s: Session, g: GitState, repo: str) -> Brief {
     for pi in 0..s.prompts.len() {
         let turn = pi + 1
         for line in s.prompts[pi].text.lines() {
+            if is_decision_line(line) { continue }
             let l = strip_list_marker(line)
             if l.len() < 4 || l.len() > 400 { continue }
             if has_constraint_marker(l) { remember_constraint(mut b.constraints, turn, l) }
+        }
+    }
+    for ui in 0..s.utterances.len() {
+        let turn = ui + 1
+        let u = s.utterances[ui]
+        for line in u.text.lines() {
+            let parsed = parse_decision_line(line)
+            if parsed.0.is_empty() { continue }
+            b.decisions.push(Decision {
+                kind: parsed.0,
+                speaker: u.speaker.clone(),
+                turn,
+                text: parsed.1,
+                session: s.path.clone(),
+                reference: decision_ref(s.path, turn),
+            })
         }
     }
     for ci in 0..s.calls.len() {

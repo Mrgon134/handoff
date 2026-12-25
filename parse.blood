@@ -169,20 +169,13 @@ pub fn parse_claude_line(mut s: Session, v: view std.json.Value) {
             let mut_text = false
             let _ = mut_text
             if c.as_str_view() is .Some(t) {
-                if !t.trim().is_empty() {
-                    s.assistant_msgs = s.assistant_msgs + 1
-                    s.last_assistant = t.to_owned()
-                }
+                s.add_assistant(t.to_owned())
             } else if c.is_array() {
                 for i in 0..c.len() {
                     if c.at_view(i) is .Some(b) {
                         let bt = jstr(b, "type")
                         if bt == "text" {
-                            let t = jstr(b, "text")
-                            if !t.trim().is_empty() {
-                                s.assistant_msgs = s.assistant_msgs + 1
-                                s.last_assistant = t
-                            }
+                            s.add_assistant(jstr(b, "text"))
                         } else if bt == "tool_use" {
                             let name = jstr(b, "name")
                             let id = jstr(b, "id")
@@ -238,11 +231,7 @@ pub fn parse_codex_line(mut s: Session, v: view std.json.Value, use_events: bool
         if !use_events { return }
         if pt == "user_message" { s.add_prompt(jstr(p, "message"), ts) }
         else if pt == "agent_message" {
-            let msg = jstr(p, "message")
-            if !msg.trim().is_empty() {
-                s.assistant_msgs = s.assistant_msgs + 1
-                s.last_assistant = msg
-            }
+            s.add_assistant(jstr(p, "message"))
         }
         return
     }
@@ -252,10 +241,7 @@ pub fn parse_codex_line(mut s: Session, v: view std.json.Value, use_events: bool
         let text = if p.get_view("content") is .Some(c) { content_text(c) } else { jstr(p, "message") }
         if role == "user" { s.add_prompt(text, ts) }
         else if role == "assistant" {
-            if !text.trim().is_empty() {
-                s.assistant_msgs = s.assistant_msgs + 1
-                s.last_assistant = text
-            }
+            s.add_assistant(text)
         }
     } else if pt == "function_call" {
         let name = jstr(p, "name")
@@ -295,8 +281,7 @@ pub fn parse_opencode_part(mut s: Session, role: str, b: view std.json.Value) {
         if t.trim().is_empty() { return }
         if role == "user" { s.add_prompt(t, "") }
         else if role == "assistant" {
-            s.assistant_msgs = s.assistant_msgs + 1
-            s.last_assistant = t
+            s.add_assistant(t)
         }
     } else if bt == "tool" {
         let name = jstr(b, "tool")
