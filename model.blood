@@ -5,6 +5,13 @@ pub struct Prompt {
     pub ts: str,
 }
 
+/// One substantive user prompt or assistant text message, in conversation order.
+pub struct Utterance {
+    /// "user" or "assistant"
+    pub speaker: str,
+    pub text: str,
+}
+
 pub struct ToolCall {
     pub id: str,
     pub name: str,
@@ -28,6 +35,8 @@ pub struct Session {
     pub ended: str,
     pub prompts: Vec<Prompt>,
     pub calls: Vec<ToolCall>,
+    /// User prompts and assistant text messages in the order they were recorded.
+    pub utterances: Vec<Utterance>,
     pub assistant_msgs: u64,
     pub last_assistant: str,
     pub records: u64,
@@ -48,6 +57,7 @@ pub fn Session.new(agent: str, path: str) -> Session {
         ended: "",
         prompts: Vec.new(),
         calls: Vec.new(),
+        utterances: Vec.new(),
         assistant_msgs: 0,
         last_assistant: "",
         records: 0,
@@ -66,7 +76,16 @@ pub fn Session.add_prompt(mut s: Session, text: str, ts: str) {
     if s.prompts.len() > 0 {
         if s.prompts[s.prompts.len() - 1].text == clean { return }
     }
-    s.prompts.push(Prompt { text: clean, ts: ts.clone() })
+    s.prompts.push(Prompt { text: clean.clone(), ts: ts.clone() })
+    s.utterances.push(Utterance { speaker: "user", text: clean })
+}
+
+/// Record a non-empty assistant text message as the next conversation turn.
+pub fn Session.add_assistant(mut s: Session, text: str) {
+    if text.trim().is_empty() { return }
+    s.assistant_msgs = s.assistant_msgs + 1
+    s.last_assistant = text.clone()
+    s.utterances.push(Utterance { speaker: "assistant", text: text.clone() })
 }
 
 pub fn Session.find_call(s: Session, id: str) -> Option<u64> {

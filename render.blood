@@ -62,6 +62,17 @@ pub fn render_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, li
         o.push("- ... $more more\n")
     }
 
+    if b.decisions.len() > 0 {
+        o.push("\n## Decisions\n\n")
+        o.push("From session `${s.path}`.\n\n")
+        let dec_start = if b.decisions.len() > limits.decisions { b.decisions.len() - limits.decisions } else { 0 }
+        if dec_start > 0 { o.push("- ... $dec_start earlier decision(s) omitted\n") }
+        for i in dec_start..b.decisions.len() {
+            let d = b.decisions[i]
+            o.push("- [turn ${d.turn}] ${d.speaker} ${d.kind}: ${d.text}\n")
+        }
+    }
+
     o.push("\n## Files touched\n\n")
     if b.files.len() == 0 { o.push("- No edited files detected in the session or git status.\n") }
     let fshown = 0
@@ -166,6 +177,7 @@ pub struct Limits {
     pub goal: u64,
     pub latest: u64,
     pub constraints: u64,
+    pub decisions: u64,
     pub files: u64,
     pub checks: u64,
     pub dead_ends: u64,
@@ -175,7 +187,7 @@ pub struct Limits {
 }
 
 pub fn Limits.full() -> Limits {
-    Limits { goal: 1500, latest: 1500, constraints: 20, files: 40, checks: 12, dead_ends: 8, assistant: 800, diff: true, diff_chars: 1500 }
+    Limits { goal: 1500, latest: 1500, constraints: 20, decisions: 16, files: 40, checks: 12, dead_ends: 8, assistant: 800, diff: true, diff_chars: 1500 }
 }
 
 pub fn json_array_strings(items: Vec<str>) -> str {
@@ -200,6 +212,20 @@ pub fn json_array_constraints(items: Vec<Constraint>) -> str {
         first = false
         o.push("{\"turn\": ${it.turn}, \"text\": ${json_quote(it.text)}}")
     }
+    o.push("]")
+    o
+}
+
+pub fn json_array_decisions(items: Vec<Decision>) -> str {
+    let o = std.text.with_capacity(64)
+    o.push("[")
+    let first = true
+    for it in items {
+        if !first { o.push(",") }
+        first = false
+        o.push("\n    {\"kind\": ${json_quote(it.kind)}, \"speaker\": ${json_quote(it.speaker)}, \"turn\": ${it.turn}, \"text\": ${json_quote(it.text)}, \"session\": ${json_quote(it.session)}, \"ref\": ${json_quote(it.reference)}}")
+    }
+    if !first { o.push("\n  ") }
     o.push("]")
     o
 }
@@ -233,6 +259,7 @@ pub fn render_json(s: Session, g: GitState, b: Brief, repo: str, max_chars: u64)
     o.push("  \"goal\": ${json_quote(clip(b.goal, 1500))},\n")
     o.push("  \"latest_request\": ${json_quote(clip(b.latest, 1500))},\n")
     o.push("  \"constraints\": ${json_array_constraints(b.constraints)},\n")
+    o.push("  \"decisions\": ${json_array_decisions(b.decisions)},\n")
     o.push("  \"files_touched\": ${json_array_strings(b.files)},\n")
     o.push("  \"verification\": [")
     let first = true
@@ -282,9 +309,9 @@ pub fn fit_markdown(s: Session, g: GitState, b: Brief, repo: str, to: str, max_c
     let steps = [
         Limits.full(),
         Limits { assistant: 0, diff_chars: 800, ..Limits.full() },
-        Limits { assistant: 0, diff: false, goal: 900, latest: 900, files: 25, constraints: 12, checks: 8, dead_ends: 5, ..Limits.full() },
-        Limits { assistant: 0, diff: false, goal: 500, latest: 500, files: 15, constraints: 8, checks: 5, dead_ends: 3, ..Limits.full() },
-        Limits { assistant: 0, diff: false, goal: 240, latest: 240, files: 8, constraints: 4, checks: 3, dead_ends: 2, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 900, latest: 900, files: 25, constraints: 12, decisions: 10, checks: 8, dead_ends: 5, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 500, latest: 500, files: 15, constraints: 8, decisions: 6, checks: 5, dead_ends: 3, ..Limits.full() },
+        Limits { assistant: 0, diff: false, goal: 240, latest: 240, files: 8, constraints: 4, decisions: 3, checks: 3, dead_ends: 2, ..Limits.full() },
     ]
     let last = render_markdown(s, g, b, repo, to, Limits.full())
     if max_chars == 0 { return last }

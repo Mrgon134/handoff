@@ -76,6 +76,7 @@ expect_not_contains "claude: no absolute duplicate" "$OUT" "/work/api/src/rateLi
 expect_contains "claude: failed verification" "$OUT" '- `npm test` — FAILED'
 expect_contains "claude: failed call counter" "$OUT" "Tool calls that returned errors: 1"
 expect_not_contains "claude: failed verification is not a dead end" "$OUT" "## Dead ends"
+expect_not_contains "claude: no Decisions section without markers" "$OUT" "## Decisions"
 expect_contains "claude: branch" "$OUT" '- Branch: `main`'
 expect_contains "claude: head subject" "$OUT" "initial api scaffold"
 expect_contains "claude: dirty counts" "$OUT" "dirty (1 staged, 2 unstaged, 1 untracked)"
@@ -91,6 +92,7 @@ expect_contains "codex: apply_patch updated file" "$OUT" '- `src/config.ts`'
 expect_contains "codex: apply_patch added file" "$OUT" '- `src/toml.ts`'
 expect_contains "codex: exit code 1 is FAILED" "$OUT" '- `npm test` — FAILED'
 expect_contains "codex: prompts not doubled" "$OUT" "2 user prompts"
+expect_not_contains "codex: no Decisions section without markers" "$OUT" "## Decisions"
 
 OUT=$("$BIN" --session "$FIX/opencode/storage/session/proj1/ses_01.json" --repo "$REPO")
 expect_contains "opencode storage: header" "$OUT" "# Handoff: OpenCode session"
@@ -108,7 +110,7 @@ expect_contains "opencode export: single prompt" "$OUT" "Same as the goal"
 
 echo "# targets"
 OUT=$("$BIN" --session "$FIX/claude-session.jsonl" --repo "$REPO" --to json)
-if python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema']=='handoff/v1'; assert d['source']['agent']=='claude'; assert d['verification'][0]['status']=='error'; assert d['git']['staged']==1; assert d['failed_tool_calls']==1; assert d['dead_ends']==[]" <<<"$OUT"; then ok "--to json is valid JSON with expected fields"; else bad "--to json"; fi
+if python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema']=='handoff/v1'; assert d['source']['agent']=='claude'; assert d['verification'][0]['status']=='error'; assert d['git']['staged']==1; assert d['failed_tool_calls']==1; assert d['dead_ends']==[]; assert d['decisions']==[]" <<<"$OUT"; then ok "--to json is valid JSON with expected fields"; else bad "--to json"; fi
 for t in claude codex opencode cursor; do
   A=$("$BIN" --session "$FIX/claude-session.jsonl" --repo "$REPO" --to markdown | sed -n 3p)
   Bt=$("$BIN" --session "$FIX/claude-session.jsonl" --repo "$REPO" --to $t | sed -n 3p)
@@ -342,6 +344,115 @@ assert ends[2]['order']==3
 assert all(x['command']!='npm test' for x in ends), ends
 assert d['verification'][0]['command']=='npm test' and d['verification'][0]['status']=='error'
 " <<<"$OUT"; then ok "dead ends json: non-verification failures listed, verification not duplicated"; else bad "dead ends json"; echo "$OUT" | head -40; fi
+
+echo "# decisions: explicit DECISION/REJECTED markers"
+DEC="$TMP/decisions.jsonl"
+python3 - "$DEC" <<'PY'
+import json, sys
+recs = []
+def user(t):
+    recs.append({"type": "user", "cwd": "/work/api", "message": {"role": "user", "content": t}})
+def assistant(t):
+    recs.append({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": t}]}})
+user("Add a limiter.\nDECISION: Use a token bucket, not a leaky bucket.\nDon't change the public schema.")
+assistant("I'll start with an in-memory bucket.\n- REJECTED: Redis as the only store.")
+user("1. decision: Keep refill at 10 tokens per second.")
+assistant("rejected: Disable the burst test.")
+open(sys.argv[1], "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+OUT=$("$BIN" --session "$DEC" --repo "$REPO")
+expect_contains "decisions md: section" "$OUT" "## Decisions"
+expect_contains "decisions md: source session" "$OUT" "From session \`$DEC\`."
+expect_contains "decisions md: user decision" "$OUT" "- [turn 1] user decision: Use a token bucket, not a leaky bucket."
+expect_contains "decisions md: assistant rejected" "$OUT" "- [turn 2] assistant rejected: Redis as the only store."
+expect_contains "decisions md: later user decision" "$OUT" "- [turn 3] user decision: Keep refill at 10 tokens per second."
+expect_contains "decisions md: later assistant rejected" "$OUT" "- [turn 4] assistant rejected: Disable the burst test."
+expect_contains "decisions md: ordinary constraint still listed" "$OUT" "- [turn 1] Don't change the public schema."
+OUT=$("$BIN" --session "$DEC" --repo "$REPO" --to json)
+if python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+xs=d['decisions']
+assert [(x['kind'],x['speaker'],x['turn'],x['text']) for x in xs]==[
+    ('decision','user',1,'Use a token bucket, not a leaky bucket.'),
+    ('rejected','assistant',2,'Redis as the only store.'),
+    ('decision','user',3,'Keep refill at 10 tokens per second.'),
+    ('rejected','assistant',4,'Disable the burst test.'),
+], xs
+assert all(x['session']==sys.argv[1] and x['ref']==sys.argv[1]+'#turn-'+str(x['turn']) for x in xs), xs
+" "$DEC" <<<"$OUT"; then ok "decisions json: kind, speaker, turn, session, and ref"; else bad "decisions json"; echo "$OUT" | head -40; fi
+
+CODEX_DEC="$TMP/decisions-codex.jsonl"
+python3 - "$CODEX_DEC" <<'PY'
+import json, sys
+recs = [
+    {"type": "session_meta", "payload": {"id": "c-dec", "cwd": "/work/api"}},
+    {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Migrate the loader.\nDECISION: Keep JSON as a fallback."}]}},
+    {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "REJECTED: Drop JSON support entirely."}]}},
+]
+open(sys.argv[1], "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+OUT=$("$BIN" --session "$CODEX_DEC" --repo "$REPO")
+expect_contains "codex decisions md: user decision" "$OUT" "- [turn 1] user decision: Keep JSON as a fallback."
+expect_contains "codex decisions md: assistant rejected" "$OUT" "- [turn 2] assistant rejected: Drop JSON support entirely."
+
+OC_DEC="$TMP/decisions-opencode.json"
+python3 - "$OC_DEC" <<'PY'
+import json, sys
+doc = {
+    "info": {"id": "ses_dec", "directory": "/work/api"},
+    "messages": [
+        {"info": {"role": "user"}, "parts": [{"type": "text", "text": "Add pagination.\nDecision: Use cursor pagination."}]},
+        {"info": {"role": "assistant"}, "parts": [{"type": "text", "text": "rejected: Offset pagination."}]},
+    ],
+}
+open(sys.argv[1], "w").write(json.dumps(doc))
+PY
+OUT=$("$BIN" --session "$OC_DEC" --repo "$REPO")
+expect_contains "opencode json decisions md: user decision" "$OUT" "- [turn 1] user decision: Use cursor pagination."
+expect_contains "opencode json decisions md: assistant rejected" "$OUT" "- [turn 2] assistant rejected: Offset pagination."
+
+DB_DEC="$TMP/decisions-opencode.db"
+python3 - "$DB_DEC" "$REPO" <<'PY'
+import json, sqlite3, sys
+path, repo = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(path)
+c.execute("CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL, directory text NOT NULL, title text, version text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL)")
+c.execute("CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)")
+c.execute("CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL, ordinal integer NOT NULL, type text NOT NULL, call_id text, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL, PRIMARY KEY (message_id, ordinal))")
+c.execute("INSERT INTO session_v2 VALUES ('ses_dec','prj','', 'dec', ?, 'decisions', '2.0.0', 1, 2)", (repo,))
+c.execute("INSERT INTO session_message VALUES ('m1','ses_dec','user',1,1,1,?)", (json.dumps({"text": "Add search.\nDECISION: Use SQLite FTS5."}),))
+c.execute("INSERT INTO session_message VALUES ('m2','ses_dec','assistant',2,2,2,?)", (json.dumps({"content": []}),))
+c.execute("INSERT INTO session_part VALUES ('m2','ses_dec',0,'text',NULL,2,2,?)", (json.dumps({"type": "text", "text": "REJECTED: External search service."}),))
+c.commit(); c.close()
+PY
+OUT=$("$BIN" --session "$DB_DEC#ses_dec" --repo "$REPO")
+expect_contains "opencode sqlite decisions md: user decision" "$OUT" "- [turn 1] user decision: Use SQLite FTS5."
+expect_contains "opencode sqlite decisions md: assistant rejected" "$OUT" "- [turn 2] assistant rejected: External search service."
+OUT=$("$BIN" --session "$DB_DEC#ses_dec" --repo "$REPO" --to json)
+if python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+xs=d['decisions']
+assert xs[0]['text']=='Use SQLite FTS5.' and xs[0]['turn']==1 and xs[0]['speaker']=='user'
+assert xs[1]['kind']=='rejected' and xs[1]['speaker']=='assistant' and xs[1]['turn']==2
+assert xs[0]['session'].endswith('decisions-opencode.db#ses_dec')
+assert xs[0]['ref']==xs[0]['session']+'#turn-1'
+" <<<"$OUT"; then ok "opencode sqlite decisions json: turn and session ref"; else bad "opencode sqlite decisions json"; echo "$OUT" | head -40; fi
+
+CAP="$TMP/decisions-cap.jsonl"
+python3 - "$CAP" <<'PY'
+import json, sys
+lines = ["Plan the limiter."] + [f"DECISION: Choice {i}." for i in range(1, 19)]
+rec = {"type": "user", "cwd": "/work/api", "message": {"role": "user", "content": "\n".join(lines)}}
+open(sys.argv[1], "w").write(json.dumps(rec) + "\n")
+PY
+OUT=$("$BIN" --session "$CAP" --repo "$REPO" --max-chars 0)
+expect_contains "decisions cap: earlier entries omitted" "$OUT" "- ... 2 earlier decision(s) omitted"
+expect_not_contains "decisions cap: first choice dropped from Decisions" "$OUT" "- [turn 1] user decision: Choice 1."
+expect_not_contains "decisions cap: second choice dropped from Decisions" "$OUT" "- [turn 1] user decision: Choice 2."
+expect_contains "decisions cap: third choice kept" "$OUT" "- [turn 1] user decision: Choice 3."
+expect_contains "decisions cap: last choice kept" "$OUT" "- [turn 1] user decision: Choice 18."
 
 echo
 echo "$PASS passed, $FAIL failed"

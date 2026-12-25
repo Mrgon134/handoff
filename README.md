@@ -171,7 +171,8 @@ These pipe forms follow each CLI's documented stdin behavior and were not execut
 
 - **Goal**: the first substantive user prompt, with injected blocks such as `<system-reminder>` and `<environment_context>` removed. Meta records, sidechains, and local-command caveats are skipped.
 - **Latest request**: the last substantive user prompt.
-- **Constraints**: user lines containing markers such as "don't", "do not", "never", "must", "keep", "avoid", "without", "should not", each prefixed with the user prompt turn it came from, for example `- [turn 3] Don't touch the migrations folder.`. Turns count substantive user prompts from 1 (the goal is turn 1). If the same line (after whitespace collapsing, case-sensitive) is repeated in a later prompt, it is listed once, at the later turn, so the list stays in turn order. This is keyword matching, so a line can be listed even when the marker is incidental.
+- **Constraints**: user lines containing markers such as "don't", "do not", "never", "must", "keep", "avoid", "without", "should not", each prefixed with the user prompt turn it came from, for example `- [turn 3] Don't touch the migrations folder.`. Turns count substantive user prompts from 1 (the goal is turn 1). If the same line (after whitespace collapsing, case-sensitive) is repeated in a later prompt, it is listed once, at the later turn, so the list stays in turn order. This is keyword matching, so a line can be listed even when the marker is incidental. Lines that start with `DECISION:` or `REJECTED:` are listed under Decisions instead.
+- **Decisions**: explicit `DECISION:` and `REJECTED:` lines from user prompts and assistant messages. Matching is case-insensitive and ignores optional Markdown list bullets or numbering (`- DECISION: ...`, `1. REJECTED: ...`). The section is omitted when no markers are present. Each line shows the 1-based conversation turn (user prompts and assistant text messages, in order), the speaker, the kind, and the cleaned text, for example `- [turn 2] assistant rejected: Redis as the only store.`. The section names the source session so a later reader can jump back to that turn. Markdown keeps the most recent decisions when the brief is shortened.
 - **Files touched**: files edited, written, or patched by tool calls (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, Codex `apply_patch`, OpenCode `edit`/`write`/`patch`), made repo-relative, plus files currently dirty in git, tagged `(staged)`, `(modified)`, `(staged + unstaged)`, or `(untracked)`.
 - **Verification**: shell commands that look like tests, builds, or lints (`npm test`, `cargo test`, `pytest`, `go test`, `blood test`, `tsc`, `eslint`, ...), marked `passed`, `FAILED`, or `result unknown` from the tool result (`is_error`, Codex exit codes, OpenCode `status: error` or `metadata.exit`). A check followed by later file-modifying tool calls in the same session is marked `*(stale — N edit(s) after)*`, where N counts Edit, Write, MultiEdit, NotebookEdit, Codex `apply_patch`, and OpenCode `edit`/`write`/`patch` calls after it. Read-only calls such as `Read`, `Glob`, and `Grep`, and shell commands, are not counted. A later re-run of the check after those edits is fresh. When any tool call returned an error, the section also ends with `Tool calls that returned errors: N`.
 - **Dead ends**: failed tool calls that are not already listed as verification checks, such as a failed `npm install`, `curl`, migration script, `git apply`, or edit. Each line shows the 1-based call order, the command or tool name (plus edited files when there is no command), and a clipped error snippet. The section is omitted when there are none. Failed verification commands stay under Verification and are not repeated here. Markdown keeps the most recent dead ends when the brief is shortened.
@@ -192,6 +193,17 @@ These pipe forms follow each CLI's documented stdin behavior and were not execut
   "verification": [
     {"command": "npm test", "status": "ok", "stale": true, "edits_after": 2},
     {"command": "npm test", "status": "ok", "stale": false, "edits_after": 0}
+  ]
+}
+```
+
+`decisions` lists explicit `DECISION:` / `REJECTED:` lines. Each entry carries `kind`, `speaker`, conversation `turn`, cleaned `text`, the source `session` path, and a jump-back `ref` of the form `<session>#turn-<N>`:
+
+```json
+{
+  "decisions": [
+    {"kind": "decision", "speaker": "user", "turn": 1, "text": "Use a token bucket, not a leaky bucket.", "session": "fixtures/claude-session.jsonl", "ref": "fixtures/claude-session.jsonl#turn-1"},
+    {"kind": "rejected", "speaker": "assistant", "turn": 2, "text": "Redis as the only store.", "session": "fixtures/claude-session.jsonl", "ref": "fixtures/claude-session.jsonl#turn-2"}
   ]
 }
 ```
@@ -246,6 +258,7 @@ The large transcript is a generated Claude Code-style JSONL: 20,000 lines, 11,24
 - Codex rollouts compressed by Codex itself (`rollout-*.jsonl.zst`) are not read. Decompress them first, or pass a plain `.jsonl`.
 - Claude Code subagent transcripts (`<session>/subagents/*.jsonl`) are not discovered.
 - Constraint and verification detection are keyword heuristics, not semantic analysis. Turn tags show when each constraint was stated, but a later constraint that contradicts or lifts an earlier one does not remove it; both stay listed, and the receiving agent has to compare their turns.
+- Decisions are collected only from explicit `DECISION:` / `REJECTED:` line-start markers. Unmarked prose is ignored. Decision turns count user prompts and assistant text messages in conversation order, which is a different numbering from constraint turns (those count user prompts only).
 - Staleness counts file-modifying tool calls recorded in the session after each check. It does not record the git commit each check ran against, and it does not see edits made through shell commands (redirects, `sed -i`, formatters, `git checkout`) or edits made outside the session. Failed edit calls are counted too.
 - Estimated tokens are `bytes / 4`, a rough size signal, not a tokenizer count.
 - Timestamps in `list` are shown in UTC.
