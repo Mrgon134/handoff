@@ -1,0 +1,184 @@
+namespace handoff
+
+pub struct Prompt {
+    pub text: str,
+    pub ts: str,
+}
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    /// Shell command, when the call runs one.
+    pub command: str,
+    /// Files this call edits, writes, or patches.
+    pub files: Vec<str>,
+    /// 0 unknown, 1 ok, 2 error
+    pub status: u8,
+    pub detail: str,
+}
+
+pub struct Session {
+    pub agent: str,
+    pub path: str,
+    pub id: str,
+    pub cwd: str,
+    pub bytes: u64,
+    pub mtime_ns: i64,
+    pub started: str,
+    pub ended: str,
+    pub prompts: Vec<Prompt>,
+    pub calls: Vec<ToolCall>,
+    pub assistant_msgs: u64,
+    pub last_assistant: str,
+    pub records: u64,
+    pub bad_lines: u64,
+    /// Provider-reported context size of the last response (input + cache + output), 0 if absent.
+    pub last_context_tokens: u64,
+}
+
+pub fn Session.new(agent: str, path: str) -> Session {
+    Session {
+        agent: agent.clone(),
+        path: path.clone(),
+        id: "",
+        cwd: "",
+        bytes: 0,
+        mtime_ns: 0,
+        started: "",
+        ended: "",
+        prompts: Vec.new(),
+        calls: Vec.new(),
+        assistant_msgs: 0,
+        last_assistant: "",
+        records: 0,
+        bad_lines: 0,
+        last_context_tokens: 0,
+    }
+}
+
+pub fn Session.turns(s: Session) -> u64 { s.prompts.len() + s.assistant_msgs }
+
+pub fn Session.add_prompt(mut s: Session, text: str, ts: str) {
+    let clean = strip_noise(text)
+    if clean.trim().is_empty() { return }
+    if is_noise_prompt(clean) { return }
+    // Codex mirrors prompts across event_msg and response_item streams; drop exact repeats in a row.
+    if s.prompts.len() > 0 {
+        if s.prompts[s.prompts.len() - 1].text == clean { return }
+    }
+    s.prompts.push(Prompt { text: clean, ts: ts.clone() })
+}
+
+pub fn Session.find_call(s: Session, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    let n = s.calls.len()
+    loop (i: u64 = n) {
+        if i == 0 { break .None }
+        if s.calls[i - 1].id == id { break .Some(i - 1) }
+        continue(i - 1)
+    }
+}
+
+pub fn Session.finish_call(mut s: Session, id: str, failed: bool, detail: str) {
+    if s.find_call(id) is .Some(i) {
+        s.calls[i].status = if failed { 2 } else { 1 }
+        s.calls[i].detail = clip(one_line(detail), 200)
+    }
+}
+
+// ---------- JSON access helpers (borrow, never clone subtrees) ----------
+
+pub fn jstr(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str_view() is .Some(t) { return t.to_owned() }
+    }
+    ""
+}
+
+pub fn jview(v: view std.json.Value, key: str) -> Option<view std.json.Value> {
+    v.get_view(key)
+}
+
+pub fn jbool(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { return x.as_bool() ?? false }
+    false
+}
+
+pub fn ju64(v: view std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { return x.as_u64() ?? 0 }
+    0
+}
+
+pub fn jlen(v: view std.json.Value) -> u64 { v.len() }
+
+pub fn parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Parse JSON that may itself be a JSON-encoded string (Codex function_call arguments).
+pub fn json_string_of(v: view std.json.Value) -> str {
+    if v.as_str_view() is .Some(t) { return t.to_owned() }
+    ""
+}
+
+// ---------- text cleanup ----------
+
+pub fn is_tag_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// Remove XML-ish wrapper blocks that agents inject (<system-reminder>, <environment_context>, ...).
+/// Tags must contain '-' or '_' so generics and comparisons in prose survive.
+pub fn strip_noise(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let n = text.len()
+    loop (i: u64 = 0, skip_tag: str = "", in_skip: bool = false) {
+        if i >= n { break () }
+        let c = text.byte(i)
+        if in_skip {
+            // look for closing tag
+            if c == '<' && i + 2 < n && text.byte(i + 1) == '/' {
+                let close = "</${skip_tag}>"
+                if i + close.len() <= n && text[i..i + close.len()] == close {
+                    continue(i + close.len(), "", false)
+                }
+            }
+            continue(i + 1, skip_tag.clone(), true)
+        }
+        if c == '<' {
+            // parse tag name
+            let j = loop (k: u64 = i + 1) {
+                if k < n && is_tag_name_byte(text.byte(k)) { continue(k + 1) }
+                break k
+            }
+            if j > i + 1 && j < n && (text.byte(j) == '>' || text.byte(j) == ' ') {
+                let name = text[i + 1..j].clone()
+                if name.contains("-") || name.contains("_") {
+                    // find end of opening tag
+                    let end = loop (k: u64 = j) {
+                        if k >= n { break n }
+                        if text.byte(k) == '>' { break k + 1 }
+                        continue(k + 1)
+                    }
+                    let self_closing = end >= 2 && end <= n && text.byte(end - 2) == '/'
+                    if self_closing || end == n { continue(end, "", false) }
+                    continue(end, name, true)
+                }
+            }
+        }
+        let nx = next_char(text, i)
+        out.push(text[i..nx])
+        continue(nx, "", false)
+    }
+    out.trim()
+}
+
+pub fn is_noise_prompt(t: str) -> bool {
+    let s = t.trim()
+    if s.starts_with("<command-") || s.starts_with("<local-command") { return true }
+    if s.starts_with("Caveat: The messages below were generated by the user while running local commands") { return true }
+    if s.starts_with("[Request interrupted by user") { return true }
+    if s.starts_with("# AGENTS.md instructions for") { return true }
+    if s.starts_with("<environment_context>") { return true }
+    false
+}

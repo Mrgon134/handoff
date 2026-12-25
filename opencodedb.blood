@@ -1,0 +1,343 @@
+namespace handoff
+
+pub struct DbSession {
+    pub id: str,
+    pub directory: str,
+    pub updated_ms: i64,
+    pub bytes: u64,
+}
+
+/// Split "db#session" references. Returns (db path, session id or "").
+pub fn split_db_ref(reference: str) -> (str, str) {
+    let i = reference.rfind("#") ?? return (reference.clone(), "")
+    if true {
+        let db = reference[0..i].clone()
+        if db.ends_with(".db") { return (db, reference[i + 1..reference.len()].clone()) }
+    }
+    (reference.clone(), "")
+}
+
+pub fn is_db_ref(reference: str) -> bool needs { std.sys.Fs } {
+    let parts = split_db_ref(reference)
+    is_file(parts.0) && is_sqlite_file(parts.0)
+}
+
+/// Session table used by this database: "session_v2" (current), "session" (legacy SQLite), or "".
+pub fn db_session_table(path: str) -> str needs { std.sys.Fs } {
+    if sql_has_table(path, "session_v2") { return "session_v2" }
+    if sql_has_table(path, "session") { return "session" }
+    ""
+}
+
+pub fn db_error(path: str) -> str needs { std.sys.Fs } {
+    if !is_sqlite_file(path) { return "$path is not a SQLite database" }
+    let probe = sql_query(path, "SELECT count(*) FROM sqlite_master", [], 1)
+    if !probe.error.is_empty() { return "$path is not a readable SQLite database (corrupt or unsupported)" }
+    if db_session_table(path).is_empty() { return "$path has no OpenCode session table (expected session_v2 or session)" }
+    ""
+}
+
+pub fn parse_i64_text(s: str) -> i64 {
+    let neg = s.starts_with("-")
+    let digits = if neg { s[1..s.len()].clone() } else { s.clone() }
+    if parse_u64_or(digits) is .Some(n) {
+        if neg { return 0 - n.to_i64() }
+        return n.to_i64()
+    }
+    0
+}
+
+/// Root sessions (no parent) in a database, optionally filtered by directory match.
+pub fn db_sessions(path: str) -> Vec<DbSession> needs { std.sys.Fs } {
+    let out: Vec<DbSession> = Vec.new()
+    let table = db_session_table(path)
+    if table.is_empty() { return out }
+    let r = sql_query(path, "SELECT id, directory, time_updated, parent_id FROM $table ORDER BY time_updated DESC", [], 4)
+    // Table names cannot be bound; query each known table explicitly.
+    let rows = if table == "session_v2" {
+        sql_query(path, "SELECT id, directory, time_updated, parent_id FROM session_v2 ORDER BY time_updated DESC", [], 4)
+    } else {
+        sql_query(path, "SELECT id, directory, time_updated, parent_id FROM session ORDER BY time_updated DESC", [], 4)
+    }
+    let _ = r
+    for row in rows.rows {
+        if !row[3].is_empty() { continue }
+        out.push(DbSession { id: row[0].clone(), directory: row[1].clone(), updated_ms: parse_i64_text(row[2]), bytes: 0 })
+    }
+    out
+}
+
+pub fn db_session_bytes(path: str, id: str) -> u64 needs { std.sys.Fs } {
+    let total = 0
+    if sql_has_table(path, "session_message") {
+        let r = sql_query(path, "SELECT coalesce(sum(length(data)), 0) FROM session_message WHERE session_id = ?", [id.clone()], 1)
+        if r.rows.len() > 0 { total = total + (parse_u64_or(r.rows[0][0]) ?? 0) }
+    }
+    if sql_has_table(path, "session_part") {
+        let r = sql_query(path, "SELECT coalesce(sum(length(data)), 0) FROM session_part WHERE session_id = ?", [id.clone()], 1)
+        if r.rows.len() > 0 { total = total + (parse_u64_or(r.rows[0][0]) ?? 0) }
+    }
+    if sql_has_table(path, "message") {
+        let r = sql_query(path, "SELECT coalesce(sum(length(data)), 0) FROM message WHERE session_id = ?", [id.clone()], 1)
+        if r.rows.len() > 0 { total = total + (parse_u64_or(r.rows[0][0]) ?? 0) }
+    }
+    if sql_has_table(path, "part") {
+        let r = sql_query(path, "SELECT coalesce(sum(length(data)), 0) FROM part WHERE session_id = ?", [id.clone()], 1)
+        if r.rows.len() > 0 { total = total + (parse_u64_or(r.rows[0][0]) ?? 0) }
+    }
+    total
+}
+
+pub fn json_or_null(text: str) -> str {
+    if text.trim().is_empty() { return "null" }
+    if parse_json(text) is .Some(_) { return text.trim().clone() }
+    "null"
+}
+
+/// Convert one v2 assistant content item into the legacy part shape the OpenCode parser reads.
+pub fn v2_content_to_part(item: view std.json.Value) -> str {
+    let t = jstr(item, "type")
+    if t == "text" {
+        let o = std.text.with_capacity(64)
+        o.push("{\"type\":\"text\",\"text\":")
+        o.push(json_quote(jstr(item, "text")))
+        o.push("}")
+        return o
+    }
+    if t == "tool" {
+        let name = jstr(item, "name")
+        let id = jstr(item, "id")
+        let status = ""
+        let input = "null"
+        let output = std.text.with_capacity(32)
+        let exit_meta = ""
+        if item.get_view("state") is .Some(st) {
+            status = jstr(st, "status")
+            if st.get_view("input") is .Some(inp) { if inp.is_object() { input = std.json.Value.encode(inp) } }
+            if st.get_view("content") is .Some(c) {
+                if c.is_array() {
+                    for i in 0..c.len() {
+                        if c.at_view(i) is .Some(x) {
+                            if jstr(x, "type") == "text" { output.push(jstr(x, "text")); output.push("\n") }
+                        }
+                    }
+                } else if c.as_str_view() is .Some(s) { output.push(s.to_owned()) }
+            }
+            if st.get_view("metadata") is .Some(md) {
+                if md.get_view("exit") is .Some(x) { if x.as_i64() is .Some(n) { exit_meta = "$n" } }
+            }
+            if st.get_view("error") is .Some(err) {
+                if output.trim().is_empty() {
+                    if err.as_str_view() is .Some(s) { output.push(s.to_owned()) }
+                    else if err.get_view("message") is .Some(m) { if m.as_str_view() is .Some(s) { output.push(s.to_owned()) } }
+                }
+            }
+        }
+        let o = std.text.with_capacity(128)
+        o.push("{\"type\":\"tool\",\"tool\":")
+        o.push(json_quote(name))
+        o.push(",\"callID\":")
+        o.push(json_quote(id))
+        o.push(",\"state\":{\"status\":")
+        o.push(json_quote(status))
+        o.push(",\"input\":")
+        o.push(input)
+        o.push(",\"output\":")
+        o.push(json_quote(output.trim()))
+        if !exit_meta.is_empty() { o.push(",\"metadata\":{\"exit\":$exit_meta}") }
+        o.push("}}")
+        return o
+    }
+    ""
+}
+
+/// Build an OpenCode export JSON document for one database session.
+pub fn db_session_export(path: str, id: str) -> str needs { std.sys.Fs } {
+    let table = db_session_table(path)
+    let meta = if table == "session_v2" {
+        sql_query(path, "SELECT id, directory FROM session_v2 WHERE id = ?", [id.clone()], 2)
+    } else {
+        sql_query(path, "SELECT id, directory FROM session WHERE id = ?", [id.clone()], 2)
+    }
+    if meta.rows.len() == 0 { return "" }
+    let directory = meta.rows[0][1].clone()
+    let o = std.text.with_capacity(4096)
+    o.push("{\"info\":{\"id\":")
+    o.push(json_quote(id))
+    o.push(",\"directory\":")
+    o.push(json_quote(directory))
+    o.push("},\"messages\":[")
+    let first = true
+
+    let v2_count = 0
+    if sql_has_table(path, "session_message") {
+        let c = sql_query(path, "SELECT count(*) FROM session_message WHERE session_id = ?", [id.clone()], 1)
+        if c.rows.len() > 0 { v2_count = parse_u64_or(c.rows[0][0]) ?? 0 }
+    }
+    if v2_count > 0 {
+        let msgs = sql_query(path, "SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq", [id.clone()], 3)
+        let has_parts = sql_has_table(path, "session_part")
+        for row in msgs.rows {
+            let mid = row[0].clone()
+            let kind = row[1].clone()
+            if parse_json(row[2]) is .Some(data) {
+                if kind == "user" {
+                    if !first { o.push(",") }
+                    first = false
+                    o.push("{\"info\":{\"role\":\"user\"},\"parts\":[{\"type\":\"text\",\"text\":")
+                    o.push(json_quote(jstr(data, "text")))
+                    o.push("}]}")
+                } else if kind == "assistant" {
+                    if !first { o.push(",") }
+                    first = false
+                    o.push("{\"info\":{\"role\":\"assistant\"},\"parts\":[")
+                    let pfirst = true
+                    let used_parts = false
+                    if has_parts {
+                        let parts = sql_query(path, "SELECT data FROM session_part WHERE message_id = ? ORDER BY ordinal", [mid], 1)
+                        for p in parts.rows {
+                            if parse_json(p[0]) is .Some(item) {
+                                let conv = v2_content_to_part(item)
+                                if !conv.is_empty() {
+                                    if !pfirst { o.push(",") }
+                                    pfirst = false
+                                    o.push(conv)
+                                    used_parts = true
+                                }
+                            }
+                        }
+                    }
+                    if !used_parts {
+                        if data.get_view("content") is .Some(content) {
+                            if content.is_array() {
+                                for i in 0..content.len() {
+                                    if content.at_view(i) is .Some(item) {
+                                        let conv = v2_content_to_part(item)
+                                        if !conv.is_empty() {
+                                            if !pfirst { o.push(",") }
+                                            pfirst = false
+                                            o.push(conv)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    o.push("]}")
+                } else if kind == "shell" {
+                    if !first { o.push(",") }
+                    first = false
+                    let exit = if data.get_view("exit") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+                    let status = jstr(data, "status")
+                    let st = if status == "error" || exit != 0 { "error" } else { "completed" }
+                    o.push("{\"info\":{\"role\":\"assistant\"},\"parts\":[{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"\",\"state\":{\"status\":\"$st\",\"input\":{\"command\":")
+                    o.push(json_quote(jstr(data, "command")))
+                    o.push("},\"metadata\":{\"exit\":$exit}}}]}")
+                }
+            }
+        }
+    } else if sql_has_table(path, "message") {
+        let msgs = sql_query(path, "SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created, id", [id.clone()], 2)
+        let has_parts = sql_has_table(path, "part")
+        for row in msgs.rows {
+            let role = if parse_json(row[1]) is .Some(m) { jstr(m, "role") } else { "" }
+            if !first { o.push(",") }
+            first = false
+            o.push("{\"info\":{\"role\":")
+            o.push(json_quote(role))
+            o.push("},\"parts\":[")
+            if has_parts {
+                let parts = sql_query(path, "SELECT data FROM part WHERE message_id = ? ORDER BY time_created, id", [row[0].clone()], 1)
+                let pfirst = true
+                for p in parts.rows {
+                    let t = p[0].trim()
+                    if t.is_empty() || parse_json(t) is .None { continue }
+                    if !pfirst { o.push(",") }
+                    pfirst = false
+                    o.push(t)
+                }
+            }
+            o.push("]}")
+        }
+    }
+    o.push("]}")
+    o
+}
+
+/// OpenCode database files in the data root: opencode.db and channel databases opencode-<channel>.db.
+pub fn opencode_db_files() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let root = opencode_root()
+    let out: Vec<str> = Vec.new()
+    let main = pjoin(root, "opencode.db")
+    if is_file(main) { out.push(main) }
+    for e in list_dir(root) {
+        if e.name.starts_with("opencode-") && e.name.ends_with(".db") {
+            let p = pjoin(root, e.name)
+            if is_file(p) { out.push(p) }
+        }
+    }
+    out
+}
+
+pub fn discover_opencode_db(repo: str, allow_subdirs: bool, mut out: Vec<Candidate>) needs { std.sys.Fs, std.sys.Env } {
+    for db in opencode_db_files() {
+        if !db_error(db).is_empty() { continue }
+        for s in db_sessions(db) {
+            let cwd = s.directory.clone()
+            if norm_dir(cwd) == norm_dir(repo) || (allow_subdirs && cwd_matches(cwd, repo)) {
+                let reference = "$db#${s.id}"
+                let bytes = db_session_bytes(db, s.id)
+                out.push(Candidate { agent: "opencode", path: reference, cwd, bytes, mtime_ns: s.updated_ms * 1000000, turns: 0 })
+            }
+        }
+    }
+}
+
+/// Load a database session reference. When no session id is given, pick the newest root session
+/// matching scope; if none matches, the newest root session in the database.
+pub fn load_db_session(reference: str, scope: str, allow_subdirs: bool) -> Session needs { std.sys.Fs } {
+    let parts = split_db_ref(reference)
+    let db = parts.0
+    let sessions = db_sessions(db)
+    let id = parts.1.clone()
+    let updated = 0
+    if id.is_empty() {
+        for s in sessions {
+            if norm_dir(s.directory) == norm_dir(scope) || (allow_subdirs && cwd_matches(s.directory, scope)) {
+                id = s.id.clone()
+                updated = s.updated_ms
+                break
+            }
+        }
+        if id.is_empty() && sessions.len() > 0 {
+            id = sessions[0].id.clone()
+            updated = sessions[0].updated_ms
+        }
+    } else {
+        for s in sessions {
+            if s.id == id { updated = s.updated_ms }
+        }
+        if updated == 0 {
+            // child sessions are skipped by db_sessions; look up directly
+            let table = db_session_table(db)
+            let r = if table == "session_v2" { sql_query(db, "SELECT time_updated FROM session_v2 WHERE id = ?", [id.clone()], 1) } else { sql_query(db, "SELECT time_updated FROM session WHERE id = ?", [id.clone()], 1) }
+            if r.rows.len() > 0 { updated = parse_i64_text(r.rows[0][0]) }
+        }
+    }
+    let shown = "$db#$id"
+    let export = db_session_export(db, id)
+    let s = parse_transcript(shown, export, "opencode")
+    s.bytes = db_session_bytes(db, id)
+    s.mtime_ns = updated * 1000000
+    s.id = id
+    s
+}
+
+pub fn db_has_session(reference: str) -> bool needs { std.sys.Fs } {
+    let parts = split_db_ref(reference)
+    if parts.1.is_empty() { return db_sessions(parts.0).len() > 0 }
+    let table = db_session_table(parts.0)
+    if table.is_empty() { return false }
+    let r = if table == "session_v2" { sql_query(parts.0, "SELECT id FROM session_v2 WHERE id = ?", [parts.1.clone()], 1) } else { sql_query(parts.0, "SELECT id FROM session WHERE id = ?", [parts.1.clone()], 1) }
+    r.rows.len() > 0
+}

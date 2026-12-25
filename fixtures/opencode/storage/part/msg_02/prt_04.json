@@ -1,0 +1,1 @@
+{"id":"prt_04","messageID":"msg_02","sessionID":"ses_01","type":"tool","callID":"call_2","tool":"bash","state":{"status":"completed","input":{"command":"bun test upload"},"output":"1 fail\nupload race","metadata":{"exit":1}}}

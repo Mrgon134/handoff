@@ -1,0 +1,435 @@
+namespace handoff
+
+/// Flatten a message content value (string, or array of blocks with "text") into text.
+pub fn content_text(v: view std.json.Value) -> str {
+    if v.as_str_view() is .Some(t) { return t.to_owned() }
+    if v.is_array() {
+        let out = std.text.with_capacity(64)
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(b) {
+                let kind = jstr(b, "type")
+                if kind == "text" || kind == "input_text" || kind == "output_text" || kind.is_empty() {
+                    let t = jstr(b, "text")
+                    if !t.is_empty() {
+                        if !out.is_empty() { out.push("\n") }
+                        out.push(t)
+                    }
+                }
+            }
+        }
+        return out
+    }
+    ""
+}
+
+pub fn is_edit_tool(name: str) -> bool {
+    let n = lower(name)
+    n == "edit" || n == "write" || n == "multiedit" || n == "notebookedit" || n == "apply_patch" || n == "patch" || n == "create" || n == "str_replace" || n == "str_replace_editor" || n == "write_file" || n == "edit_file"
+}
+
+pub fn is_shell_tool(name: str) -> bool {
+    let n = lower(name)
+    n == "bash" || n == "exec_command" || n == "shell" || n == "shell_command" || n == "local_shell" || n == "run_command" || n == "execute"
+}
+
+/// Pull file paths out of an apply_patch body.
+pub fn patch_files(patch: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in patch.lines() {
+        let l = line.trim()
+        for marker in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] {
+            if l.starts_with(marker) { push_unique(mut out, l[marker.len()..l.len()].clone()) }
+        }
+    }
+    out
+}
+
+pub fn input_files(name: str, input: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !is_edit_tool(name) { return out }
+    for key in ["file_path", "filePath", "path", "notebook_path", "file"] {
+        let p = jstr(input, key)
+        if !p.is_empty() { push_unique(mut out, p) }
+    }
+    if input.get_view("edits") is .Some(edits) {
+        // MultiEdit edits share the top-level file_path; nothing extra unless per-edit paths exist.
+        if edits.is_array() {
+            for i in 0..edits.len() {
+                if edits.at_view(i) is .Some(e) {
+                    let p = jstr(e, "file_path")
+                    if !p.is_empty() { push_unique(mut out, p) }
+                }
+            }
+        }
+    }
+    let patch = jstr(input, "patch")
+    if !patch.is_empty() {
+        for f in patch_files(patch) { push_unique(mut out, f) }
+    }
+    let inp = jstr(input, "input")
+    if !inp.is_empty() && inp.contains("*** ") {
+        for f in patch_files(inp) { push_unique(mut out, f) }
+    }
+    out
+}
+
+pub fn input_command(name: str, input: view std.json.Value) -> str {
+    if !is_shell_tool(name) { return "" }
+    if input.get_view("command") is .Some(c) {
+        if c.as_str_view() is .Some(t) { return t.to_owned() }
+        if c.is_array() {
+            // ["bash","-lc","npm test"] -> last element
+            let parts: Vec<str> = Vec.new()
+            for i in 0..c.len() {
+                if c.at_view(i) is .Some(x) {
+                    if x.as_str_view() is .Some(t) { parts.push(t.to_owned()) }
+                }
+            }
+            if parts.len() >= 3 && (parts[0] == "bash" || parts[0] == "sh" || parts[0] == "zsh") { return parts[parts.len() - 1].clone() }
+            return std.text.join(parts, " ")
+        }
+    }
+    let cmd = jstr(input, "cmd")
+    if !cmd.is_empty() { return cmd }
+    ""
+}
+
+/// Detect failure in a tool output string (Codex embeds exit codes / JSON metadata).
+pub fn output_failed(text: str) -> bool {
+    let t = text.trim()
+    if let_json_failed(t) { return true }
+    if t.starts_with("Exit code: ") {
+        let rest = t["Exit code: ".len()..t.len()].clone()
+        let num = loop (i: u64 = 0) {
+            if i < rest.len() && rest.byte(i) >= '0' && rest.byte(i) <= '9' { continue(i + 1) }
+            break rest[0..i].clone()
+        }
+        if parse_u64_or(num) is .Some(code) { return code != 0 }
+    }
+    if t.contains("\"exit_code\":") && !t.contains("\"exit_code\":0") { return true }
+    false
+}
+
+pub fn let_json_failed(t: str) -> bool {
+    if !t.starts_with("{") { return false }
+    if parse_json(t) is .Some(v) {
+        if v.get_view("metadata") is .Some(m) {
+            if m.get_view("exit_code") is .Some(c) {
+                if c.as_i64() is .Some(n) { return n != 0 }
+            }
+        }
+        if v.get_view("exit_code") is .Some(c) {
+            if c.as_i64() is .Some(n) { return n != 0 }
+        }
+        if jbool(v, "is_error") || jbool(v, "isError") { return true }
+    }
+    false
+}
+
+// ---------------- Claude Code ----------------
+
+pub fn parse_claude_line(mut s: Session, v: view std.json.Value) {
+    let kind = jstr(v, "type")
+    let ts = jstr(v, "timestamp")
+    if s.started.is_empty() && !ts.is_empty() { s.started = ts.clone() }
+    if !ts.is_empty() { s.ended = ts.clone() }
+    if s.cwd.is_empty() { s.cwd = jstr(v, "cwd") }
+    if s.id.is_empty() { s.id = jstr(v, "sessionId") }
+    if jbool(v, "isSidechain") { return }
+    if v.get_view("message") is .Some(m) {} else { return }
+    let m = v.get_view("message") ?? return
+    if kind == "user" {
+        if m.get_view("content") is .Some(c) {
+            if c.as_str_view() is .Some(_) {
+                if !jbool(v, "isMeta") { s.add_prompt(content_text(c), ts) }
+            } else if c.is_array() {
+                let text = std.text.with_capacity(32)
+                for i in 0..c.len() {
+                    if c.at_view(i) is .Some(b) {
+                        let bt = jstr(b, "type")
+                        if bt == "text" {
+                            if !text.is_empty() { text.push("\n") }
+                            text.push(jstr(b, "text"))
+                        } else if bt == "tool_result" {
+                            let id = jstr(b, "tool_use_id")
+                            let body = if b.get_view("content") is .Some(rc) { content_text(rc) } else { "" }
+                            s.finish_call(id, jbool(b, "is_error"), body)
+                        }
+                    }
+                }
+                if !jbool(v, "isMeta") { s.add_prompt(text, ts) }
+            }
+        }
+    } else if kind == "assistant" {
+        if m.get_view("usage") is .Some(u) {
+            let total = ju64(u, "input_tokens") + ju64(u, "cache_read_input_tokens") + ju64(u, "cache_creation_input_tokens") + ju64(u, "output_tokens")
+            if total > 0 { s.last_context_tokens = total }
+        }
+        if m.get_view("content") is .Some(c) {
+            let mut_text = false
+            let _ = mut_text
+            if c.as_str_view() is .Some(t) {
+                if !t.trim().is_empty() {
+                    s.assistant_msgs = s.assistant_msgs + 1
+                    s.last_assistant = t.to_owned()
+                }
+            } else if c.is_array() {
+                for i in 0..c.len() {
+                    if c.at_view(i) is .Some(b) {
+                        let bt = jstr(b, "type")
+                        if bt == "text" {
+                            let t = jstr(b, "text")
+                            if !t.trim().is_empty() {
+                                s.assistant_msgs = s.assistant_msgs + 1
+                                s.last_assistant = t
+                            }
+                        } else if bt == "tool_use" {
+                            let name = jstr(b, "name")
+                            let id = jstr(b, "id")
+                            let call = if b.get_view("input") is .Some(inp) {
+                                ToolCall { id, name: name.clone(), command: input_command(name, inp), files: input_files(name, inp), status: 0, detail: "" }
+                            } else {
+                                ToolCall { id, name: name.clone(), command: "", files: Vec.new(), status: 0, detail: "" }
+                            }
+                            s.calls.push(call)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------- Codex CLI ----------------
+
+pub fn codex_has_roled_messages(text: str) -> bool {
+    text.contains("\"type\":\"response_item\"") && text.contains("\"role\":")
+}
+
+pub fn parse_codex_line(mut s: Session, v: view std.json.Value, use_events: bool) {
+    let kind = jstr(v, "type")
+    let ts = jstr(v, "timestamp")
+    if s.started.is_empty() && !ts.is_empty() { s.started = ts.clone() }
+    if !ts.is_empty() { s.ended = ts.clone() }
+    let p = v.get_view("payload") ?? return
+    if kind == "session_meta" {
+        if s.cwd.is_empty() { s.cwd = jstr(p, "cwd") }
+        if s.id.is_empty() {
+            s.id = jstr(p, "id")
+            if s.id.is_empty() { s.id = jstr(p, "session_id") }
+        }
+        return
+    }
+    if kind == "turn_context" {
+        if s.cwd.is_empty() { s.cwd = jstr(p, "cwd") }
+        return
+    }
+    let pt = jstr(p, "type")
+    if kind == "event_msg" {
+        if pt == "token_count" {
+            if p.get_view("info") is .Some(info) {
+                if info.get_view("last_token_usage") is .Some(u) {
+                    let total = ju64(u, "input_tokens") + ju64(u, "output_tokens")
+                    if total > 0 { s.last_context_tokens = total }
+                }
+            }
+            return
+        }
+        if !use_events { return }
+        if pt == "user_message" { s.add_prompt(jstr(p, "message"), ts) }
+        else if pt == "agent_message" {
+            let msg = jstr(p, "message")
+            if !msg.trim().is_empty() {
+                s.assistant_msgs = s.assistant_msgs + 1
+                s.last_assistant = msg
+            }
+        }
+        return
+    }
+    if kind != "response_item" { return }
+    if pt == "message" {
+        let role = jstr(p, "role")
+        let text = if p.get_view("content") is .Some(c) { content_text(c) } else { jstr(p, "message") }
+        if role == "user" { s.add_prompt(text, ts) }
+        else if role == "assistant" {
+            if !text.trim().is_empty() {
+                s.assistant_msgs = s.assistant_msgs + 1
+                s.last_assistant = text
+            }
+        }
+    } else if pt == "function_call" {
+        let name = jstr(p, "name")
+        let id = jstr(p, "call_id")
+        let args_text = jstr(p, "arguments")
+        let call = if parse_json(args_text) is .Some(args) {
+            ToolCall { id, name: name.clone(), command: input_command(name, args), files: input_files(name, args), status: 0, detail: "" }
+        } else {
+            ToolCall { id, name: name.clone(), command: "", files: Vec.new(), status: 0, detail: "" }
+        }
+        s.calls.push(call)
+    } else if pt == "custom_tool_call" {
+        let name = jstr(p, "name")
+        let id = jstr(p, "call_id")
+        let input = jstr(p, "input")
+        let files = if name == "apply_patch" || input.contains("*** ") { patch_files(input) } else { Vec.new() }
+        s.calls.push(ToolCall { id, name, command: "", files, status: 0, detail: "" })
+    } else if pt == "local_shell_call" {
+        let id = jstr(p, "call_id")
+        let command = if p.get_view("action") is .Some(a) { input_command("shell", a) } else { "" }
+        s.calls.push(ToolCall { id, name: "local_shell", command, files: Vec.new(), status: 0, detail: "" })
+    } else if pt == "function_call_output" || pt == "custom_tool_call_output" {
+        let id = jstr(p, "call_id")
+        let out = if p.get_view("output") is .Some(o) { content_text(o) } else { "" }
+        s.finish_call(id, output_failed(out), out)
+    }
+}
+
+// ---------------- OpenCode ----------------
+
+/// Parse one OpenCode part (text / tool / patch ...) given its message role.
+pub fn parse_opencode_part(mut s: Session, role: str, b: view std.json.Value) {
+    let bt = jstr(b, "type")
+    if bt == "text" {
+        if jbool(b, "synthetic") || jbool(b, "ignored") { return }
+        let t = jstr(b, "text")
+        if t.trim().is_empty() { return }
+        if role == "user" { s.add_prompt(t, "") }
+        else if role == "assistant" {
+            s.assistant_msgs = s.assistant_msgs + 1
+            s.last_assistant = t
+        }
+    } else if bt == "tool" {
+        let name = jstr(b, "tool")
+        let id = jstr(b, "callID")
+        let call = if b.get_view("state") is .Some(st) {
+            let status_text = jstr(st, "status")
+            let output = jstr(st, "output")
+            let meta_exit = if st.get_view("metadata") is .Some(md) { if md.get_view("exit") is .Some(x) { x.as_i64() ?? 0 } else { 0 } } else { 0 }
+            let status: u8 = if status_text == "error" { 2 } else if status_text == "completed" { if output_failed(output) || meta_exit != 0 { 2 } else { 1 } } else { 0 }
+            let c = if st.get_view("input") is .Some(inp) {
+                ToolCall { id, name: name.clone(), command: input_command(name, inp), files: input_files(name, inp), status, detail: clip(one_line(output), 200) }
+            } else {
+                ToolCall { id, name: name.clone(), command: "", files: Vec.new(), status, detail: "" }
+            }
+            c
+        } else {
+            ToolCall { id, name: name.clone(), command: "", files: Vec.new(), status: 0, detail: "" }
+        }
+        s.calls.push(call)
+    } else if bt == "patch" {
+        if b.get_view("files") is .Some(fs) {
+            if fs.is_array() {
+                let files: Vec<str> = Vec.new()
+                for i in 0..fs.len() {
+                    if fs.at_view(i) is .Some(f) {
+                        if f.as_str_view() is .Some(t) { push_unique(mut files, t.to_owned()) }
+                    }
+                }
+                s.calls.push(ToolCall { id: "", name: "patch", command: "", files, status: 1, detail: "" })
+            }
+        }
+    }
+}
+
+/// OpenCode export JSON: { info: {...}, messages: [ { info: {role}, parts: [...] } ] }
+pub fn parse_opencode_export(mut s: Session, v: view std.json.Value) -> bool {
+    if v.get_view("messages") is .Some(msgs) {} else { return false }
+    let msgs = v.get_view("messages") ?? return false
+    if !msgs.is_array() { return false }
+    if v.get_view("info") is .Some(info) {
+        s.id = jstr(info, "id")
+        s.cwd = jstr(info, "directory")
+    }
+    for i in 0..msgs.len() {
+        if msgs.at_view(i) is .Some(m) {
+            s.records = s.records + 1
+            let role = if m.get_view("info") is .Some(mi) { jstr(mi, "role") } else { jstr(m, "role") }
+            if m.get_view("parts") is .Some(parts) {
+                if parts.is_array() {
+                    for k in 0..parts.len() {
+                        if parts.at_view(k) is .Some(p) { parse_opencode_part(mut s, role, p) }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Detect transcript format from content: "claude", "codex", "opencode", or "".
+pub fn detect_format(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("{") {
+        if parse_json(t) is .Some(v) {
+            if v.get_view("messages") is .Some(_) && (v.get_view("info") is .Some(_) || v.get_view("parts") is .Some(_)) { return "opencode" }
+            if v.get_view("messages") is .Some(_) { return "opencode" }
+            let kind = jstr(v, "type")
+            if kind == "session_meta" || kind == "response_item" || kind == "event_msg" || kind == "turn_context" { return "codex" }
+            if kind == "user" || kind == "assistant" || kind == "system" || kind == "summary" { return "claude" }
+            if !jstr(v, "sessionID").is_empty() || !jstr(v, "projectID").is_empty() { return "opencode" }
+        }
+    }
+    // JSONL: inspect the first parseable lines
+    let lines = t.lines()
+    let seen: u64 = 0
+    for line in lines {
+        if seen >= 20 { break }
+        let l = line.trim()
+        if l.is_empty() { continue }
+        seen = seen + 1
+        if parse_json(l) is .Some(v) {
+            let kind = jstr(v, "type")
+            if kind == "session_meta" || kind == "response_item" || kind == "event_msg" || kind == "turn_context" { return "codex" }
+            if v.get_view("payload") is .Some(_) { return "codex" }
+            if kind == "user" || kind == "assistant" || kind == "system" || kind == "summary" || kind == "file-history-snapshot" { return "claude" }
+            if v.get_view("message") is .Some(_) { return "claude" }
+            if !jstr(v, "sessionID").is_empty() || v.get_view("parts") is .Some(_) { return "opencode" }
+        }
+    }
+    ""
+}
+
+/// Parse a whole transcript file body. format "" means auto-detect.
+pub fn parse_transcript(path: str, text: str, format: str) -> Session {
+    let fmt = if format.is_empty() || format == "auto" { detect_format(text) } else { format.clone() }
+    let s = Session.new(fmt, path)
+    let trimmed = text.trim()
+    if fmt == "opencode" && trimmed.starts_with("{") {
+        if parse_json(trimmed) is .Some(v) {
+            if parse_opencode_export(mut s, v) { return s }
+        }
+    }
+    let use_events = fmt == "codex" && !codex_has_roled_messages(text)
+    // OpenCode JSONL export: lines may be messages with parts.
+    let oc_roles: Vec<str> = Vec.new()
+    let _ = oc_roles
+    for line in text.lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        if parse_json(l) is .Some(v) {
+            s.records = s.records + 1
+            if fmt == "claude" { parse_claude_line(mut s, v) }
+            else if fmt == "codex" { parse_codex_line(mut s, v, use_events) }
+            else if fmt == "opencode" { parse_opencode_jsonl_line(mut s, v) }
+        } else {
+            s.bad_lines = s.bad_lines + 1
+        }
+    }
+    s
+}
+
+/// OpenCode JSONL: either {info:{role}, parts:[...]} per line, or flat part records with role.
+pub fn parse_opencode_jsonl_line(mut s: Session, v: view std.json.Value) {
+    if v.get_view("parts") is .Some(parts) {
+        let role = if v.get_view("info") is .Some(mi) { jstr(mi, "role") } else { jstr(v, "role") }
+        if parts.is_array() {
+            for k in 0..parts.len() {
+                if parts.at_view(k) is .Some(p) { parse_opencode_part(mut s, role, p) }
+            }
+        }
+        return
+    }
+    if s.cwd.is_empty() { s.cwd = jstr(v, "directory") }
+    let role = jstr(v, "role")
+    if v.get_view("part") is .Some(p) { parse_opencode_part(mut s, role, p) }
+}
